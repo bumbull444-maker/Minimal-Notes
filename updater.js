@@ -439,7 +439,9 @@ function buildNsisScript({ setupPath, ownerPid, appExePath, appProcessName }) {
     'Start-Process -FilePath $setup -ArgumentList \'/S\' -Wait',
     'Start-Sleep -Milliseconds 1500',
     'if (-not (Get-Process -Name $appProc -ErrorAction SilentlyContinue)) { Start-Process -FilePath $appExe }',
-    'Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue'
+    'Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue',
+    '$updDir = Split-Path -Parent $setup',
+    'Remove-Item -LiteralPath $updDir -Force -ErrorAction SilentlyContinue'
   ].join('\r\n');
 }
 
