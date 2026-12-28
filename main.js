@@ -18,6 +18,16 @@ if (isSmokeTest || isScreenshot) {
 
 const notesFile = () => path.join(app.getPath('userData'), 'notes.json');
 
+function getInitialBackground() {
+  try {
+    if (fs.existsSync(notesFile())) {
+      const data = JSON.parse(fs.readFileSync(notesFile(), 'utf8'));
+      if (data && data.theme === 'dark') return '#1f1f1e';
+    }
+  } catch (_) {}
+  return '#fcfcfa';
+}
+
 let mainWindow = null;
 let lastState = null;
 
@@ -36,7 +46,7 @@ function createWindow() {
     minHeight: 440,
     title: 'Заметки',
     icon: path.join(__dirname, 'icon.ico'),
-    backgroundColor: '#fcfcfa',
+    backgroundColor: getInitialBackground(),
     autoHideMenuBar: true,
     show: !isSmokeTest,
     webPreferences: {
@@ -73,13 +83,19 @@ function createWindow() {
           const diskNotes = Array.isArray(onDisk.notes) ? onDisk.notes : [];
           check.diskExact = diskNotes.length === expected.length
             && expected.every((exp) => diskNotes.some((n) => n.id === exp.id && n.html === exp.html));
+          check.themeExact = onDisk.theme === check.expectedTheme && onDisk.groupingEnabled === check.expectedGrouping;
+          const meta = check.expectedActiveMeta;
+          const metaNote = meta ? diskNotes.find((n) => n.id === meta.id) : null;
+          check.metaExact = !!metaNote && metaNote.title === meta.title && metaNote.group === meta.group;
           delete check.expected;
-          check.ok = check.ok && check.uiRestored && check.diskExact;
-          console.log('SMOKE_RESULT:' + JSON.stringify(check));
-          cleanupTempAndExit(check.ok ? 0 : 1);
+          delete check.expectedTheme;
+          delete check.expectedGrouping;
+          delete check.expectedActiveMeta;
+          check.ok = check.ok && check.metaExact;
+          check.ok = check.ok && check.uiRestored && check.diskExact && check.themeExact;
+          reportSmoke('SMOKE_RESULT:' + JSON.stringify(check), check.ok ? 0 : 1);
         } catch (err) {
-          console.error('SMOKE_RELOAD_ERROR:', err && err.stack ? err.stack : err);
-          cleanupTempAndExit(1);
+          reportSmoke('SMOKE_RELOAD_ERROR:' + String(err && err.stack ? err.stack : err), 1);
         }
         return;
       }
@@ -89,15 +105,13 @@ function createWindow() {
         );
         const result = await mainWindow.webContents.executeJavaScript('window.__NOTES_SMOKE__()');
         if (!result.ok) {
-          console.log('SMOKE_RESULT:' + JSON.stringify(result));
-          cleanupTempAndExit(1);
+          reportSmoke('SMOKE_RESULT:' + JSON.stringify(result), 1);
           return;
         }
         // Перезагружаем интерфейс, чтобы проверить реальное восстановление из файла на диске.
         mainWindow.loadFile(path.join(__dirname, 'index.html'), { query: { reloaded: '1' } });
       } catch (err) {
-        console.error('SMOKE_ERROR:', err && err.stack ? err.stack : err);
-        cleanupTempAndExit(1);
+        reportSmoke('SMOKE_ERROR:' + String(err && err.stack ? err.stack : err), 1);
       }
     });
   }
@@ -128,6 +142,24 @@ function cleanupTempAndExit(code) {
     fs.rmSync(app.getPath('userData'), { recursive: true, force: true });
   } catch (_) {}
   app.exit(code);
+  // Страховка, если Chromium задерживает выход.
+  setTimeout(() => process.exit(code), 1500).unref();
+}
+
+function reportSmoke(line, code) {
+  try { console.log(line); } catch (_) {}
+  try {
+    const arg = process.argv.find((a) => a.startsWith('--smoke-out='));
+    const target = arg ? arg.slice('--smoke-out='.length) : process.env.NOTES_SMOKE_OUT;
+    if (target) fs.writeFileSync(target, line + '\n', 'utf8');
+  } catch (_) {}
+  cleanupTempAndExit(code);
+}
+
+if (isSmokeTest) {
+  setTimeout(() => {
+    reportSmoke('SMOKE_TIMEOUT:Превышен лимит времени автотеста (45 с)', 2);
+  }, 45000).unref();
 }
 
 function buildMenu() {
@@ -140,6 +172,7 @@ function buildMenu() {
       label: 'Файл',
       submenu: [
         { label: 'Новая заметка', accelerator: 'CmdOrCtrl+N', click: send('note:new') },
+        { label: 'Переименовать заметку', accelerator: 'F2', click: send('note:rename') },
         { label: 'Экспорт текущей заметки…', accelerator: 'CmdOrCtrl+Shift+E', click: send('note:export') },
         { type: 'separator' },
         { label: 'Выход', role: 'quit' }
@@ -158,9 +191,20 @@ function buildMenu() {
       ]
     },
     {
+      label: 'Формат',
+      submenu: [
+        { label: 'По левому краю', accelerator: 'CmdOrCtrl+L', click: send('format:align-left') },
+        { label: 'По центру', accelerator: 'CmdOrCtrl+E', click: send('format:align-center') },
+        { label: 'По правому краю', accelerator: 'CmdOrCtrl+R', click: send('format:align-right') },
+        { label: 'По ширине', accelerator: 'CmdOrCtrl+J', click: send('format:align-justify') }
+      ]
+    },
+    {
       label: 'Вид',
       submenu: [
         { label: 'Показать / скрыть список', accelerator: 'CmdOrCtrl+\\', click: send('view:sidebar') },
+        { label: 'Тёмная тема', accelerator: 'CmdOrCtrl+Shift+D', click: send('theme:toggle') },
+        { label: 'Группировать заметки', accelerator: 'CmdOrCtrl+Shift+G', click: send('group:toggle') },
         { type: 'separator' },
         { role: 'togglefullscreen', label: 'Полный экран' },
         { role: 'resetZoom', label: 'Масштаб 100%' },

@@ -6,6 +6,14 @@
   const urlParams = new URLSearchParams(location.search);
   const isDemoSeed = urlParams.get('demo') === '1';
 
+  // Применяем сохранённую тему до первой отрисовки, чтобы не было вспышки светлого экрана.
+  try {
+    const cachedTheme = localStorage.getItem('minimal-notes-theme');
+    if (cachedTheme === 'dark' || cachedTheme === 'light') {
+      document.documentElement.dataset.theme = cachedTheme;
+    }
+  } catch (_) {}
+
   const el = {
     app: document.getElementById('app'),
     sidebar: document.getElementById('sidebar'),
@@ -13,6 +21,9 @@
     searchInput: document.getElementById('searchInput'),
     notesList: document.getElementById('notesList'),
     sidebarFooter: document.getElementById('sidebarFooter'),
+    sidebarCount: document.getElementById('sidebarCount'),
+    toggleGroupingBtn: document.getElementById('toggleGroupingBtn'),
+    newGroupBtn: document.getElementById('newGroupBtn'),
     toggleSidebarBtn: document.getElementById('toggleSidebarBtn'),
     toolbar: document.getElementById('toolbar'),
     editorScroll: document.getElementById('editorScroll'),
@@ -20,6 +31,15 @@
     emptyOverlay: document.getElementById('emptyOverlay'),
     emptyNewBtn: document.getElementById('emptyNewBtn'),
     exportBtn: document.getElementById('exportBtn'),
+    themeToggleBtn: document.getElementById('themeToggleBtn'),
+    themeIconMoon: document.getElementById('themeIconMoon'),
+    themeIconSun: document.getElementById('themeIconSun'),
+    modalBackdrop: document.getElementById('modalBackdrop'),
+    modalTitle: document.getElementById('modalTitle'),
+    modalInput: document.getElementById('modalInput'),
+    modalError: document.getElementById('modalError'),
+    modalCancelBtn: document.getElementById('modalCancelBtn'),
+    modalOkBtn: document.getElementById('modalOkBtn'),
     saveStatus: document.getElementById('saveStatus'),
     counts: document.getElementById('counts'),
     toast: document.getElementById('toast'),
@@ -30,11 +50,19 @@
   const state = {
     notes: [],
     activeId: null,
-    search: ''
+    search: '',
+    groups: [],
+    groupingEnabled: false,
+    theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+    collapsedGroups: {}
   };
 
   let saveTimer = null;
   let toastTimer = null;
+  let contextMenuEl = null;
+  let modalMode = 'create';
+  let modalOldName = '';
+  let modalOnSuccess = null;
 
   // ── Утилиты ────────────────────────────────────────────────
 
@@ -93,12 +121,26 @@
 
   function getNoteMeta(note) {
     const lines = extractLines(note.html);
-    const title = lines.length ? lines[0].slice(0, 80) : 'Новая заметка';
-    const preview = lines.slice(1).join('  ');
+    const autoTitle = lines.length ? lines[0].slice(0, 80) : 'Новая заметка';
+    const custom = note.title && note.title.trim() ? note.title.trim() : '';
+    const rawTitle = custom || autoTitle;
+    const title = rawTitle.length >= 80 ? rawTitle.slice(0, 80) + '…' : rawTitle;
+    const previewLines = custom ? lines : lines.slice(1);
+    const preview = previewLines.join('  ');
     return {
-      title: title.length >= 80 ? title + '…' : title,
-      preview: preview ? preview.slice(0, 90) : 'Нет дополнительного текста'
+      title,
+      preview: preview ? preview.slice(0, 90) : 'Нет дополнительного текста',
+      custom: !!custom
     };
+  }
+
+  function getSafeTextAlign(node) {
+    const allowed = /^(left|right|center|justify)$/i;
+    const styleAlign = node.style && node.style.textAlign ? node.style.textAlign.trim().toLowerCase() : '';
+    if (allowed.test(styleAlign)) return styleAlign;
+    const attrAlign = node.getAttribute('align') || '';
+    if (allowed.test(attrAlign.trim())) return attrAlign.trim().toLowerCase();
+    return '';
   }
 
   function sanitizeHtml(html) {
@@ -112,6 +154,14 @@
         if ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(attr.value)) {
           node.removeAttribute(attr.name);
         }
+      }
+      // Из стилей оставляем только безопасное выравнивание — цвета/шрифты из чужих документов
+      // не должны ломать ни светлую, ни тёмную тему.
+      const align = getSafeTextAlign(node);
+      node.removeAttribute('style');
+      node.removeAttribute('align');
+      if (align && /^(P|DIV|H1|H2|H3|H4|BLOCKQUOTE|PRE|LI|UL|OL)$/.test(node.tagName)) {
+        node.style.textAlign = align;
       }
     });
     // Гарантируем единую структуру чек-листа: <div class="todo"><input type="checkbox"><span class="todo-text">…</span></div>
@@ -148,8 +198,12 @@
         while (node.firstChild) parent.insertBefore(node.firstChild, node);
         parent.removeChild(node);
       } else {
+        const align = getSafeTextAlign(node);
         for (const attr of [...node.attributes]) {
           if (!(node.tagName === 'A' && attr.name === 'href')) node.removeAttribute(attr.name);
+        }
+        if (align && /^(P|DIV|H1|H2|H3|LI|BLOCKQUOTE)$/.test(node.tagName)) {
+          node.style.textAlign = align;
         }
         if (node.tagName === 'H3') {
           const h2 = document.createElement('h2');
@@ -178,15 +232,23 @@
     el.saveStatus.classList.toggle('saved-pulse', pulse);
   }
 
+  function buildPayload() {
+    return {
+      version: 1,
+      activeId: state.activeId,
+      notes: state.notes,
+      groups: [...state.groups],
+      groupingEnabled: state.groupingEnabled,
+      theme: state.theme
+    };
+  }
+
   async function persistNow() {
     clearTimeout(saveTimer);
     saveTimer = null;
-    const payload = {
-      version: 1,
-      activeId: state.activeId,
-      notes: state.notes
-    };
+    const payload = buildPayload();
     try {
+      try { localStorage.setItem('minimal-notes-theme', state.theme); } catch (_) {}
       if (hasDesktop) {
         await window.notesAPI.save(payload);
       } else {
@@ -219,14 +281,19 @@
     note.html = sanitizeHtml(el.editor.innerHTML);
   }
 
-  function createNote(initialHtml = '') {
+  function createNote(initialHtml = '', group = '') {
     const now = Date.now();
     const note = {
       id: uid(),
+      title: '',
+      group: group || '',
       html: initialHtml,
       createdAt: now,
       updatedAt: now
     };
+    if (note.group && !state.groups.some((g) => g.toLowerCase() === note.group.toLowerCase())) {
+      state.groups.push(note.group);
+    }
     state.notes.unshift(note);
     state.activeId = note.id;
     if (state.search) {
@@ -276,14 +343,181 @@
     });
   }
 
+  function buildNoteItem(note) {
+    const meta = getNoteMeta(note);
+    const item = document.createElement('div');
+    item.className = 'note-item' + (note.id === state.activeId ? ' active' : '');
+    item.dataset.id = note.id;
+    item.setAttribute('role', 'listitem');
+    item.tabIndex = 0;
+    item.draggable = true;
+
+    const title = document.createElement('div');
+    title.className = 'note-title';
+    title.textContent = meta.title;
+    title.title = meta.title + ' — двойной клик или F2 для переименования';
+
+    const preview = document.createElement('div');
+    preview.className = 'note-preview';
+    const date = document.createElement('span');
+    date.className = 'note-date';
+    date.textContent = formatDate(note.updatedAt);
+    preview.appendChild(date);
+    preview.appendChild(document.createTextNode(meta.preview));
+
+    const del = document.createElement('button');
+    del.className = 'note-delete';
+    del.type = 'button';
+    del.title = 'Удалить заметку';
+    del.setAttribute('aria-label', 'Удалить заметку');
+    del.textContent = '×';
+    del.draggable = false;
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteNote(note.id);
+    });
+
+    item.append(title, preview, del);
+    item.addEventListener('click', () => {
+      if (item.querySelector('.note-rename-input')) return;
+      selectNote(note.id);
+    });
+    item.addEventListener('keydown', (e) => {
+      if (e.target !== item) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectNote(note.id);
+      } else if (e.key === 'F2') {
+        e.preventDefault();
+        e.stopPropagation();
+        startRenameNote(note.id);
+      }
+    });
+    item.addEventListener('dragstart', (e) => {
+      if (item.querySelector('.note-rename-input')) {
+        e.preventDefault();
+        return;
+      }
+      if (e.dataTransfer) {
+        e.dataTransfer.setData('text/plain', note.id);
+        e.dataTransfer.effectAllowed = 'move';
+      }
+    });
+    return item;
+  }
+
+  function toggleGroupCollapsed(groupName) {
+    state.collapsedGroups[groupName] = !state.collapsedGroups[groupName];
+    renderList();
+  }
+
+  function buildGroupElement(groupName, notes, isSearching) {
+    const groupEl = document.createElement('div');
+    groupEl.className = 'note-group';
+    groupEl.dataset.group = groupName;
+    const isCollapsed = !isSearching && !!state.collapsedGroups[groupName];
+    groupEl.classList.toggle('collapsed', isCollapsed);
+
+    const header = document.createElement('div');
+    header.className = 'group-header';
+    header.setAttribute('role', 'button');
+    header.tabIndex = 0;
+    header.setAttribute('aria-expanded', String(!isCollapsed));
+
+    const chevron = document.createElement('span');
+    chevron.className = 'group-chevron';
+    chevron.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
+
+    const name = document.createElement('span');
+    name.className = 'group-name';
+    name.textContent = groupName || 'Без группы';
+
+    const count = document.createElement('span');
+    count.className = 'group-count';
+    count.textContent = String(notes.length);
+
+    const addBtn = document.createElement('button');
+    addBtn.className = 'group-action-btn group-add-note';
+    addBtn.type = 'button';
+    addBtn.title = 'Новая заметка в этой группе';
+    addBtn.setAttribute('aria-label', 'Новая заметка в группе ' + (groupName || 'Без группы'));
+    addBtn.textContent = '+';
+    addBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      createNote('', groupName);
+    });
+
+    header.append(chevron, name, count, addBtn);
+
+    if (groupName) {
+      const moreBtn = document.createElement('button');
+      moreBtn.className = 'group-action-btn group-more-btn';
+      moreBtn.type = 'button';
+      moreBtn.title = 'Переименовать или удалить группу';
+      moreBtn.setAttribute('aria-label', 'Действия с группой ' + groupName);
+      moreBtn.textContent = '⋯';
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const r = moreBtn.getBoundingClientRect();
+        openGroupContextMenu(groupName, r.left, r.bottom + 4);
+      });
+      header.appendChild(moreBtn);
+    }
+
+    header.addEventListener('click', () => toggleGroupCollapsed(groupName));
+    header.addEventListener('keydown', (e) => {
+      if (e.target !== header) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleGroupCollapsed(groupName);
+      } else if (e.key === 'F2' && groupName) {
+        e.preventDefault();
+        e.stopPropagation();
+        openGroupModal('rename', groupName);
+      }
+    });
+
+    const itemsWrap = document.createElement('div');
+    itemsWrap.className = 'group-items';
+    itemsWrap.hidden = isCollapsed;
+    for (const note of notes) itemsWrap.appendChild(buildNoteItem(note));
+
+    if (!notes.length && groupName) {
+      const hint = document.createElement('div');
+      hint.className = 'group-empty-hint';
+      hint.textContent = 'Перетащите сюда заметку или выберите «Переместить в группу» в меню заметки';
+      itemsWrap.appendChild(hint);
+    }
+
+    groupEl.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      header.classList.add('drag-over');
+    });
+    groupEl.addEventListener('dragleave', (e) => {
+      if (!groupEl.contains(e.relatedTarget)) header.classList.remove('drag-over');
+    });
+    groupEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      header.classList.remove('drag-over');
+      const id = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+      if (id && state.notes.some((n) => n.id === id)) assignNoteToGroup(id, groupName);
+    });
+
+    groupEl.append(header, itemsWrap);
+    return groupEl;
+  }
+
   function renderList() {
     const query = state.search.trim().toLowerCase();
+    const isSearching = !!query;
     const sorted = [...state.notes].sort((a, b) => b.updatedAt - a.updatedAt);
 
     const filtered = sorted.filter((note) => {
       if (!query) return true;
       const meta = getNoteMeta(note);
-      const haystack = (meta.title + ' ' + extractLines(note.html).join(' ')).toLowerCase();
+      const haystack = (meta.title + ' ' + (note.group || '') + ' ' + extractLines(note.html).join(' ')).toLowerCase();
       return haystack.includes(query);
     });
 
@@ -295,54 +529,42 @@
       empty.textContent = query ? 'Ничего не найдено' : 'Пока нет заметок.\nНажмите «+», чтобы начать.';
       empty.style.whiteSpace = 'pre-line';
       el.notesList.appendChild(empty);
-    }
-
-    for (const note of filtered) {
-      const meta = getNoteMeta(note);
-      const item = document.createElement('div');
-      item.className = 'note-item' + (note.id === state.activeId ? ' active' : '');
-      item.dataset.id = note.id;
-      item.setAttribute('role', 'listitem');
-      item.tabIndex = 0;
-
-      const title = document.createElement('div');
-      title.className = 'note-title';
-      title.textContent = meta.title;
-
-      const preview = document.createElement('div');
-      preview.className = 'note-preview';
-      const date = document.createElement('span');
-      date.className = 'note-date';
-      date.textContent = formatDate(note.updatedAt);
-      preview.appendChild(date);
-      preview.appendChild(document.createTextNode(meta.preview));
-
-      const del = document.createElement('button');
-      del.className = 'note-delete';
-      del.type = 'button';
-      del.title = 'Удалить заметку';
-      del.setAttribute('aria-label', 'Удалить заметку');
-      del.textContent = '×';
-      del.addEventListener('click', (e) => {
-        e.stopPropagation();
-        deleteNote(note.id);
-      });
-
-      item.append(title, preview, del);
-      item.addEventListener('click', () => selectNote(note.id));
-      item.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          selectNote(note.id);
+    } else if (!state.groupingEnabled) {
+      for (const note of filtered) el.notesList.appendChild(buildNoteItem(note));
+    } else {
+      const knownLower = new Set(state.groups.map((g) => g.toLowerCase()));
+      const extraGroups = [];
+      for (const note of state.notes) {
+        const g = (note.group || '').trim();
+        if (g && !knownLower.has(g.toLowerCase()) && !extraGroups.some((x) => x.toLowerCase() === g.toLowerCase())) {
+          extraGroups.push(g);
         }
-      });
-      el.notesList.appendChild(item);
+      }
+      const names = [...state.groups, ...extraGroups];
+      const shown = new Set();
+
+      for (const groupName of names) {
+        const lower = groupName.toLowerCase();
+        if (shown.has(lower)) continue;
+        shown.add(lower);
+        const notes = filtered.filter((n) => (n.group || '').toLowerCase() === lower);
+        // Пустую пользовательскую группу показываем (чтобы в неё можно было перетащить заметку), но не при поиске.
+        if (!notes.length && (isSearching || !state.groups.some((g) => g.toLowerCase() === lower))) continue;
+        el.notesList.appendChild(buildGroupElement(groupName, notes, isSearching));
+      }
+
+      const ungrouped = filtered.filter((n) => !(n.group || '').trim());
+      if (ungrouped.length || (!filtered.length && !isSearching)) {
+        el.notesList.appendChild(buildGroupElement('', ungrouped, isSearching));
+      }
     }
 
     const total = state.notes.length;
-    el.sidebarFooter.textContent = query
+    el.sidebarCount.textContent = query
       ? `Найдено: ${filtered.length} из ${total}`
       : `${total} ${plural(total, ['заметка', 'заметки', 'заметок'])}`;
+    el.toggleGroupingBtn.classList.toggle('active', state.groupingEnabled);
+    el.toggleGroupingBtn.setAttribute('aria-pressed', String(state.groupingEnabled));
   }
 
   function loadEditor() {
@@ -573,6 +795,33 @@
     handleEditorInput();
   }
 
+  const ALIGN_CMDS = {
+    left: 'justifyLeft',
+    center: 'justifyCenter',
+    right: 'justifyRight',
+    justify: 'justifyFull'
+  };
+
+  function applyAlignCmd(cmd) {
+    let prevStyle = false;
+    try {
+      const val = document.queryCommandValue('styleWithCSS');
+      prevStyle = val === true || val === 'true';
+    } catch (_) {}
+    document.execCommand('styleWithCSS', false, true);
+    document.execCommand(cmd, false, null);
+    document.execCommand('styleWithCSS', false, prevStyle);
+  }
+
+  function setAlignment(mode) {
+    const cmd = ALIGN_CMDS[mode];
+    if (!cmd || !getActiveNote()) return;
+    ensureSelection();
+    applyAlignCmd(cmd);
+    updateToolbarStates();
+    handleEditorInput();
+  }
+
   function clearFormatting() {
     ensureSelection();
     if (closestInEditor('ul') || currentBlockTag() === 'li') {
@@ -580,6 +829,7 @@
     }
     if (document.queryCommandState('insertOrderedList')) document.execCommand('insertOrderedList');
     document.execCommand('formatBlock', false, 'p');
+    applyAlignCmd('justifyLeft');
     document.execCommand('removeFormat', false, null);
     const sel = window.getSelection();
     if (!sel.isCollapsed) {
@@ -632,6 +882,18 @@
     });
     el.toolbar.querySelector('[data-action="highlight"]').classList.toggle('active', !!closestInEditor('mark'));
     el.toolbar.querySelector('[data-action="todo"]').classList.toggle('active', !!closestInEditor('.todo'));
+
+    let alignState = 'left';
+    if (getActiveNote()) {
+      const blockEl = closestInEditor('p, h1, h2, h3, blockquote, pre, li, .todo') || el.editor;
+      const ta = getComputedStyle(blockEl).textAlign;
+      if (ta === 'right' || ta === 'end') alignState = 'right';
+      else if (ta === 'center') alignState = 'center';
+      else if (ta === 'justify') alignState = 'justify';
+    }
+    el.toolbar.querySelectorAll('[data-align]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.align === alignState);
+    });
   }
 
   // ── Вставка текста ─────────────────────────────────────────
@@ -756,7 +1018,7 @@
       return;
     }
     syncCurrentFromEditor();
-    const rawTitle = extractLines(note.html)[0] || 'заметка';
+    const rawTitle = (note.title && note.title.trim()) || extractLines(note.html)[0] || 'заметка';
     const defaultName = rawTitle.replace(/[<>:"/\\|?*]/g, '').trim().slice(0, 60) || 'заметка';
     const markdown = htmlToMarkdown(note.html);
     const text = htmlToPlain(note.html);
@@ -807,6 +1069,371 @@
     el.app.classList.toggle('sidebar-hidden');
   }
 
+  // ── Тема оформления ────────────────────────────────────────
+
+  function applyTheme(theme, schedulePersist = false) {
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = state.theme;
+    const isDark = state.theme === 'dark';
+    if (el.themeIconMoon) el.themeIconMoon.hidden = isDark;
+    if (el.themeIconSun) el.themeIconSun.hidden = !isDark;
+    if (el.themeToggleBtn) {
+      el.themeToggleBtn.classList.toggle('active', isDark);
+      el.themeToggleBtn.setAttribute('aria-pressed', String(isDark));
+      el.themeToggleBtn.title = isDark ? 'Светлая тема (Ctrl+Shift+D)' : 'Тёмная тема (Ctrl+Shift+D)';
+      el.themeToggleBtn.setAttribute('aria-label', isDark ? 'Включить светлую тему' : 'Включить тёмную тему');
+    }
+    try { localStorage.setItem('minimal-notes-theme', state.theme); } catch (_) {}
+    if (schedulePersist) persistNow();
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark', true);
+  }
+
+  // ── Переименование заметок ─────────────────────────────────
+
+  function renameNote(id, newTitle) {
+    const note = state.notes.find((n) => n.id === id);
+    if (!note) return false;
+    // Пустое имя возвращает автоматический заголовок из первой строки.
+    note.title = String(newTitle || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    renderList();
+    persistNow();
+    return true;
+  }
+
+  function startRenameNote(noteId) {
+    const note = state.notes.find((n) => n.id === noteId);
+    if (!note) return;
+
+    const groupKey = note.group || '';
+    if (state.groupingEnabled && state.collapsedGroups[groupKey]) {
+      state.collapsedGroups[groupKey] = false;
+    }
+    const currentInDom = [...el.notesList.querySelectorAll('.note-item')].find((it) => it.dataset.id === noteId);
+    const matchesSearch = !state.search.trim() || (() => {
+      const meta = getNoteMeta(note);
+      return (meta.title + ' ' + extractLines(note.html).join(' ')).toLowerCase().includes(state.search.trim().toLowerCase());
+    })();
+    if (!currentInDom || !matchesSearch) {
+      state.search = '';
+      el.searchInput.value = '';
+      renderList();
+    }
+
+    const item = [...el.notesList.querySelectorAll('.note-item')].find((it) => it.dataset.id === noteId);
+    if (!item) return;
+    const existingInput = item.querySelector('.note-rename-input');
+    if (existingInput) {
+      existingInput.focus();
+      existingInput.select();
+      return;
+    }
+
+    const titleEl = item.querySelector('.note-title');
+    titleEl.hidden = true;
+    item.draggable = false;
+
+    const hadCustom = !!(note.title && note.title.trim());
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'note-rename-input';
+    input.maxLength = 120;
+    input.spellcheck = false;
+    input.value = hadCustom ? note.title : getNoteMeta(note).title;
+    const initialValue = input.value.trim();
+    titleEl.after(input);
+
+    let finished = false;
+    const finish = (save) => {
+      if (finished) return;
+      finished = true;
+      if (save) {
+        // Если имя не меняли у автозаголовка — оставляем автоназвание, а не закрепляем его вручную.
+        const nextTitle = (!hadCustom && input.value.trim() === initialValue) ? '' : input.value;
+        renameNote(noteId, nextTitle);
+      } else {
+        renderList();
+      }
+      if (noteId === state.activeId) el.editor.focus({ preventScroll: true });
+    };
+
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
+    input.addEventListener('input', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        finish(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener('blur', () => finish(true));
+
+    input.focus();
+    input.select();
+  }
+
+  function renameActiveNote() {
+    const note = getActiveNote();
+    if (!note) {
+      showToast('Нет открытой заметки для переименования');
+      return;
+    }
+    startRenameNote(note.id);
+  }
+
+  // ── Группы заметок ─────────────────────────────────────────
+
+  function findGroupName(name) {
+    const clean = String(name || '').trim();
+    return state.groups.find((g) => g.toLowerCase() === clean.toLowerCase()) || null;
+  }
+
+  function createGroup(name) {
+    const clean = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!clean || findGroupName(clean)) return false;
+    state.groups.push(clean);
+    renderList();
+    persistNow();
+    return true;
+  }
+
+  function renameGroup(oldName, newName) {
+    const idx = state.groups.findIndex((g) => g.toLowerCase() === String(oldName || '').trim().toLowerCase());
+    if (idx === -1) return false;
+    const clean = String(newName || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!clean) return false;
+    const existing = findGroupName(clean);
+    if (existing && existing.toLowerCase() !== state.groups[idx].toLowerCase()) return false;
+
+    const prevName = state.groups[idx];
+    state.groups[idx] = clean;
+    for (const n of state.notes) {
+      if ((n.group || '').toLowerCase() === prevName.toLowerCase()) n.group = clean;
+    }
+    if (state.collapsedGroups[prevName] !== undefined) {
+      state.collapsedGroups[clean] = state.collapsedGroups[prevName];
+      delete state.collapsedGroups[prevName];
+    }
+    renderList();
+    persistNow();
+    return true;
+  }
+
+  function deleteGroup(name) {
+    const target = String(name || '').trim();
+    if (!target) return false;
+    state.groups = state.groups.filter((g) => g.toLowerCase() !== target.toLowerCase());
+    for (const n of state.notes) {
+      if ((n.group || '').toLowerCase() === target.toLowerCase()) n.group = '';
+    }
+    delete state.collapsedGroups[target];
+    renderList();
+    persistNow();
+    showToast('Группа удалена — заметки сохранены в «Без группы»');
+    return true;
+  }
+
+  function assignNoteToGroup(noteId, groupName) {
+    const note = state.notes.find((n) => n.id === noteId);
+    if (!note) return false;
+    const clean = String(groupName || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (clean && !findGroupName(clean)) state.groups.push(clean);
+    note.group = clean;
+    if (state.groupingEnabled && clean && state.collapsedGroups[clean]) delete state.collapsedGroups[clean];
+    renderList();
+    persistNow();
+    return true;
+  }
+
+  function toggleGrouping() {
+    state.groupingEnabled = !state.groupingEnabled;
+    renderList();
+    persistNow();
+  }
+
+  // ── Контекстное меню ───────────────────────────────────────
+
+  function closeContextMenu() {
+    if (contextMenuEl) {
+      contextMenuEl.remove();
+      contextMenuEl = null;
+    }
+  }
+
+  function positionPopup(node, x, y) {
+    node.style.left = '0px';
+    node.style.top = '0px';
+    const rect = node.getBoundingClientRect();
+    const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+    node.style.left = left + 'px';
+    node.style.top = top + 'px';
+  }
+
+  function makeMenuItem(label, onClick, opts = {}) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'context-item' + (opts.danger ? ' danger' : '') + (opts.hasSubmenu ? ' has-submenu' : '');
+    if (opts.checkable) {
+      const check = document.createElement('span');
+      check.className = 'context-check';
+      check.textContent = opts.checked ? '✓' : '';
+      btn.appendChild(check);
+    }
+    const text = document.createElement('span');
+    text.className = 'context-label';
+    text.textContent = label;
+    btn.appendChild(text);
+    if (opts.hasSubmenu) {
+      const arrow = document.createElement('span');
+      arrow.className = 'context-arrow';
+      arrow.textContent = '›';
+      btn.appendChild(arrow);
+    }
+    if (onClick) {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeContextMenu();
+        onClick();
+      });
+    }
+    return btn;
+  }
+
+  function makeMenuSep() {
+    const sep = document.createElement('div');
+    sep.className = 'context-sep';
+    return sep;
+  }
+
+  function openNoteContextMenu(noteId, x, y) {
+    const note = state.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    closeContextMenu();
+    hideToast();
+
+    const menu = document.createElement('div');
+    menu.className = 'context-menu';
+    menu.setAttribute('role', 'menu');
+    menu.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    menu.appendChild(makeMenuItem('Переименовать', () => startRenameNote(noteId)));
+    if (note.title && note.title.trim()) {
+      menu.appendChild(makeMenuItem('Вернуть название из первой строки', () => renameNote(noteId, '')));
+    }
+
+    const subItem = makeMenuItem('Переместить в группу', null, { hasSubmenu: true });
+    subItem.tabIndex = -1;
+    subItem.addEventListener('click', (e) => {
+      e.stopPropagation();
+      subItem.classList.toggle('open');
+    });
+
+    const sub = document.createElement('div');
+    sub.className = 'context-submenu';
+    sub.appendChild(makeMenuItem('Без группы', () => {
+      assignNoteToGroup(noteId, '');
+    }, { checkable: true, checked: !(note.group || '') }));
+    for (const g of state.groups) {
+      sub.appendChild(makeMenuItem(g, () => {
+        assignNoteToGroup(noteId, g);
+        if (!state.groupingEnabled) {
+          showToast('Группа назначена — включите «Группы» внизу списка, чтобы увидеть разделы');
+        }
+      }, { checkable: true, checked: (note.group || '').toLowerCase() === g.toLowerCase() }));
+    }
+    sub.appendChild(makeMenuSep());
+    sub.appendChild(makeMenuItem('Новая группа…', () => {
+      openGroupModal('create', '', (createdName) => {
+        if (createdName) {
+          assignNoteToGroup(noteId, createdName);
+          if (!state.groupingEnabled) {
+            showToast('Группа создана — включите «Группы» внизу списка, чтобы увидеть разделы');
+          }
+        }
+      });
+    }));
+    subItem.appendChild(sub);
+    menu.appendChild(subItem);
+
+    menu.appendChild(makeMenuSep());
+    menu.appendChild(makeMenuItem('Удалить заметку', () => deleteNote(noteId), { danger: true }));
+
+    document.body.appendChild(menu);
+    contextMenuEl = menu;
+    positionPopup(menu, x, y);
+
+    const itemRect = subItem.getBoundingClientRect();
+    if (itemRect.right + 190 > window.innerWidth) sub.classList.add('submenu-left');
+  }
+
+  function openGroupContextMenu(groupName, x, y) {
+    closeContextMenu();
+    const menu = document.createElement('div');
+    menu.className = 'context-menu';
+    menu.setAttribute('role', 'menu');
+    menu.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    menu.appendChild(makeMenuItem('Новая заметка здесь', () => createNote('', groupName)));
+    if (groupName) {
+      menu.appendChild(makeMenuItem('Переименовать группу', () => openGroupModal('rename', groupName)));
+      menu.appendChild(makeMenuSep());
+      menu.appendChild(makeMenuItem('Удалить группу', () => deleteGroup(groupName), { danger: true }));
+    }
+
+    document.body.appendChild(menu);
+    contextMenuEl = menu;
+    positionPopup(menu, x, y);
+  }
+
+  // ── Модальное окно для групп ───────────────────────────────
+
+  function openGroupModal(mode, oldName = '', onSuccess = null) {
+    closeContextMenu();
+    modalMode = mode;
+    modalOldName = oldName;
+    modalOnSuccess = onSuccess;
+    el.modalTitle.textContent = mode === 'rename' ? 'Переименовать группу' : 'Новая группа';
+    el.modalOkBtn.textContent = mode === 'rename' ? 'Переименовать' : 'Создать';
+    el.modalInput.value = mode === 'rename' ? oldName : '';
+    el.modalError.hidden = true;
+    el.modalError.textContent = '';
+    el.modalBackdrop.hidden = false;
+    setTimeout(() => {
+      el.modalInput.focus();
+      el.modalInput.select();
+    }, 0);
+  }
+
+  function closeGroupModal() {
+    el.modalBackdrop.hidden = true;
+    modalOnSuccess = null;
+  }
+
+  function submitGroupModal() {
+    const value = el.modalInput.value;
+    const ok = modalMode === 'rename' ? renameGroup(modalOldName, value) : createGroup(value);
+    if (!ok) {
+      el.modalError.textContent = String(value || '').trim()
+        ? 'Группа с таким названием уже существует'
+        : 'Введите название группы';
+      el.modalError.hidden = false;
+      el.modalInput.focus();
+      return false;
+    }
+    const clean = String(value).replace(/\s+/g, ' ').trim().slice(0, 60);
+    const cb = modalOnSuccess;
+    closeGroupModal();
+    if (cb) cb(clean);
+    return true;
+  }
+
   // ── События ────────────────────────────────────────────────
 
   function bindEvents() {
@@ -844,9 +1471,64 @@
     el.toolbar.querySelectorAll('[data-cmd]').forEach((btn) => {
       btn.addEventListener('click', () => runToolbarCommand(btn.dataset.cmd));
     });
+    el.toolbar.querySelectorAll('[data-align]').forEach((btn) => {
+      btn.addEventListener('click', () => setAlignment(btn.dataset.align));
+    });
     el.toolbar.querySelector('[data-action="highlight"]').addEventListener('click', toggleHighlight);
     el.toolbar.querySelector('[data-action="todo"]').addEventListener('click', insertTodoItem);
     el.toolbar.querySelector('[data-action="clear"]').addEventListener('click', clearFormatting);
+    el.themeToggleBtn.addEventListener('click', toggleTheme);
+    el.toggleGroupingBtn.addEventListener('click', toggleGrouping);
+    el.newGroupBtn.addEventListener('click', () => openGroupModal('create'));
+
+    el.notesList.addEventListener('contextmenu', (e) => {
+      const item = e.target.closest('.note-item');
+      if (item) {
+        e.preventDefault();
+        openNoteContextMenu(item.dataset.id, e.clientX, e.clientY);
+        return;
+      }
+      const header = e.target.closest('.group-header');
+      if (header) {
+        e.preventDefault();
+        const groupEl = header.closest('.note-group');
+        openGroupContextMenu(groupEl ? groupEl.dataset.group : '', e.clientX, e.clientY);
+      }
+    });
+
+    el.notesList.addEventListener('dblclick', (e) => {
+      if (e.target.closest('.note-rename-input')) return;
+      const titleEl = e.target.closest('.note-title');
+      if (!titleEl) return;
+      const item = titleEl.closest('.note-item');
+      if (item) {
+        e.preventDefault();
+        startRenameNote(item.dataset.id);
+      }
+    });
+
+    el.modalOkBtn.addEventListener('click', submitGroupModal);
+    el.modalCancelBtn.addEventListener('click', closeGroupModal);
+    el.modalBackdrop.addEventListener('mousedown', (e) => {
+      if (e.target === el.modalBackdrop) closeGroupModal();
+    });
+    el.modalInput.addEventListener('input', () => { el.modalError.hidden = true; });
+    el.modalInput.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitGroupModal();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeGroupModal();
+      }
+    });
+
+    document.addEventListener('mousedown', (e) => {
+      if (contextMenuEl && !contextMenuEl.contains(e.target)) closeContextMenu();
+    });
+    window.addEventListener('blur', closeContextMenu);
+    window.addEventListener('resize', closeContextMenu);
 
     el.editor.addEventListener('input', handleEditorInput);
     el.editor.addEventListener('paste', handlePaste);
@@ -896,8 +1578,28 @@
     });
 
     window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (!el.modalBackdrop.hidden) {
+          e.preventDefault();
+          closeGroupModal();
+          return;
+        }
+        if (contextMenuEl) {
+          e.preventDefault();
+          closeContextMenu();
+          return;
+        }
+      }
+      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const inTextField = !!(targetEl && targetEl.closest('input, textarea, .note-rename-input, .modal-box'));
+      if (e.key === 'F2' && !inTextField) {
+        e.preventDefault();
+        renameActiveNote();
+        return;
+      }
+
       const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
+      if (!mod || e.altKey) return;
       const key = e.key.toLowerCase();
 
       if (key === 's' && !e.shiftKey) {
@@ -935,8 +1637,9 @@
       }
 
       // В браузере нет нативного меню приложения — обрабатываем эти сочетания сами.
+      // В Electron их перехватывает нативное меню и присылает onMenuAction (без дублирования).
       if (!hasDesktop) {
-        if (key === 'n') {
+        if (key === 'n' && !e.shiftKey) {
           e.preventDefault();
           createNote();
         } else if (key === '\\') {
@@ -945,28 +1648,53 @@
         } else if (key === 'e' && e.shiftKey) {
           e.preventDefault();
           exportCurrent();
+        } else if (key === 'd' && e.shiftKey) {
+          e.preventDefault();
+          toggleTheme();
+        } else if (key === 'g' && e.shiftKey) {
+          e.preventDefault();
+          toggleGrouping();
+        } else if (!inTextField && !e.shiftKey && (key === 'l' || key === 'e' || key === 'r' || key === 'j')) {
+          e.preventDefault();
+          const map = { l: 'left', e: 'center', r: 'right', j: 'justify' };
+          setAlignment(map[key]);
         }
       }
     });
 
     window.addEventListener('beforeunload', () => {
+      closeContextMenu();
       syncCurrentFromEditor();
-      if (hasDesktop) window.notesAPI.save({ version: 1, activeId: state.activeId, notes: state.notes });
-      else localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, activeId: state.activeId, notes: state.notes }));
+      const payload = buildPayload();
+      try {
+        localStorage.setItem('minimal-notes-theme', state.theme);
+        if (!hasDesktop) localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch (_) {}
+      if (hasDesktop) window.notesAPI.save(payload);
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden' && saveTimer) {
-        syncCurrentFromEditor();
-        persistNow();
+      if (document.visibilityState === 'hidden') {
+        closeContextMenu();
+        if (saveTimer) {
+          syncCurrentFromEditor();
+          persistNow();
+        }
       }
     });
 
     if (hasDesktop && window.notesAPI.onMenuAction) {
       window.notesAPI.onMenuAction((action) => {
         if (action === 'note:new') createNote();
+        else if (action === 'note:rename') renameActiveNote();
         else if (action === 'note:export') exportCurrent();
         else if (action === 'view:sidebar') toggleSidebar();
+        else if (action === 'theme:toggle') toggleTheme();
+        else if (action === 'group:toggle') toggleGrouping();
+        else if (action === 'format:align-left') setAlignment('left');
+        else if (action === 'format:align-center') setAlignment('center');
+        else if (action === 'format:align-right') setAlignment('right');
+        else if (action === 'format:align-justify') setAlignment('justify');
       });
     }
   }
@@ -1039,25 +1767,38 @@
     if (stored && Array.isArray(stored.notes)) {
       state.notes = stored.notes.map((n) => ({
         id: n.id || uid(),
+        title: typeof n.title === 'string' ? n.title : '',
+        group: typeof n.group === 'string' ? n.group : '',
         html: sanitizeHtml(n.html || ''),
         createdAt: n.createdAt || Date.now(),
         updatedAt: n.updatedAt || Date.now()
       }));
+      if (Array.isArray(stored.groups)) {
+        for (const g of stored.groups) {
+          const clean = String(g || '').trim();
+          if (clean && !findGroupName(clean)) state.groups.push(clean);
+        }
+      }
+      for (const n of state.notes) {
+        if (n.group && !findGroupName(n.group)) state.groups.push(n.group);
+      }
+      state.groupingEnabled = stored.groupingEnabled === true;
       state.activeId = stored.activeId && state.notes.some((n) => n.id === stored.activeId)
         ? stored.activeId
         : (state.notes[0] ? state.notes[0].id : null);
       if (state.notes.length) state.notes.sort((a, b) => b.updatedAt - a.updatedAt);
     } else if (isDemoSeed) {
-      state.notes = demoNotes();
+      state.notes = demoNotes().map((n) => ({ title: '', group: '', ...n }));
       state.activeId = state.notes[0].id;
       await persistNow();
     } else {
-      const first = { id: uid(), html: welcomeHtml(), createdAt: Date.now(), updatedAt: Date.now() };
+      const first = { id: uid(), title: '', group: '', html: welcomeHtml(), createdAt: Date.now(), updatedAt: Date.now() };
       state.notes = [first];
       state.activeId = first.id;
       await persistNow();
     }
 
+    applyTheme(stored && (stored.theme === 'dark' || stored.theme === 'light') ? stored.theme : state.theme, false);
     bindEvents();
     renderList();
     loadEditor();
@@ -1244,19 +1985,200 @@
       el.toggleSidebarBtn.click();
       assert('sidebarToggleWorks', hiddenOk && !el.app.classList.contains('sidebar-hidden'));
 
+      // 12. Выравнивание текста, как в Word: отдельные абзацы независимо друг от друга
+      const alignNote = createNote('<p>Первая строка листа</p><p>Вторая строка листа</p>');
+      await sleep(20);
+      const firstP = el.editor.querySelector('p');
+      placeCaretAtStart(firstP);
+      el.toolbar.querySelector('[data-align="right"]').click();
+      assert('alignRightApplied', getComputedStyle(firstP).textAlign === 'right'
+        && el.toolbar.querySelector('[data-align="right"]').classList.contains('active')
+        && /text-align:\s*right/.test(getActiveNote().html));
+
+      el.toolbar.querySelector('[data-align="center"]').click();
+      assert('alignCenterApplied', getComputedStyle(firstP).textAlign === 'center');
+
+      el.toolbar.querySelector('[data-align="justify"]').click();
+      assert('alignJustifyApplied', getComputedStyle(firstP).textAlign === 'justify');
+
+      el.toolbar.querySelector('[data-align="left"]').click();
+      assert('alignLeftApplied', !el.toolbar.querySelector('[data-align="right"]').classList.contains('active')
+        && el.toolbar.querySelector('[data-align="left"]').classList.contains('active'));
+
+      el.toolbar.querySelector('[data-align="right"]').click();
+      placeCaretAtStart(el.editor.querySelectorAll('p')[1]);
+      el.toolbar.querySelector('[data-align="center"]').click();
+      assert('alignIsPerParagraph', getComputedStyle(el.editor.querySelectorAll('p')[0]).textAlign === 'right'
+        && getComputedStyle(el.editor.querySelectorAll('p')[1]).textAlign === 'center');
+      placeCaretAtStart(el.editor.querySelectorAll('p')[0]);
+
+      // После выравнивания жирный/курсив всё ещё сохраняются тегами, а не style-атрибутом.
+      const afterAlignFound = findTextNodeContaining('Вторая строка');
+      if (afterAlignFound) setCaretInText(afterAlignFound.node, afterAlignFound.start, afterAlignFound.start + 6);
+      runToolbarCommand('bold');
+      assert('boldStillWorksAfterAlign', /<b>Втор|<strong>Втор/i.test(getActiveNote().html));
+      placeCaretAtStart(el.editor.querySelectorAll('p')[0]);
+
+      assert('sanitizeKeepsOnlySafeAlign', (() => {
+        const d = document.createElement('div');
+        d.innerHTML = sanitizeHtml('<p style="text-align: center; color: rgb(255, 0, 0); background-color: black;" onclick="alert(1)" align="right">текст</p>');
+        const p = d.querySelector('p');
+        return p.style.textAlign === 'center' && !p.style.color && !p.style.backgroundColor && !p.hasAttribute('align') && !p.hasAttribute('onclick');
+      })());
+
+      // 13. Ручное название заметки не затирается первой строкой текста
+      const autoTitleBefore = getNoteMeta(alignNote).title;
+      startRenameNote(alignNote.id);
+      const renameInput = el.notesList.querySelector('.note-item[data-id="' + alignNote.id + '"] .note-rename-input');
+      assert('renameInputOpens', !!renameInput && renameInput.value === autoTitleBefore);
+      renameInput.value = 'Отчёт за декабрь';
+      renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await sleep(10);
+      const renamedItem = el.notesList.querySelector('.note-item[data-id="' + alignNote.id + '"] .note-title');
+      assert('manualRenameShownInList', !!renamedItem && renamedItem.textContent === 'Отчёт за декабрь' && alignNote.title === 'Отчёт за декабрь');
+
+      placeCaretAtStart(el.editor.querySelector('p'));
+      document.execCommand('insertText', false, 'Новое начало ');
+      handleEditorInput();
+      assert('manualTitleSurvivesFirstLineEdit', getNoteMeta(alignNote).title === 'Отчёт за декабрь'
+        && extractLines(alignNote.html)[0].startsWith('Новое начало')
+        && getComputedStyle(el.editor.querySelector('p')).textAlign === 'right');
+
+      renameNote(alignNote.id, '');
+      assert('emptyTitleRestoresAuto', getNoteMeta(alignNote).title.startsWith('Новое начало'));
+      renameNote(alignNote.id, 'Отчёт за декабрь');
+
+      // 14. Группировка с включением/выключением и управлением группами
+      assert('groupingOffByDefaultShowsFlatList', state.groupingEnabled === false && el.notesList.querySelectorAll('.note-group').length === 0);
+
+      el.toggleGroupingBtn.click();
+      assert('groupingToggleOnRendersGroups', state.groupingEnabled === true
+        && el.toggleGroupingBtn.getAttribute('aria-pressed') === 'true'
+        && el.notesList.querySelectorAll('.note-group').length >= 1);
+
+      el.newGroupBtn.click();
+      await sleep(20);
+      assert('groupModalOpens', !el.modalBackdrop.hidden);
+      el.modalInput.value = 'Работа';
+      el.modalOkBtn.click();
+      assert('groupCreatedFromModal', el.modalBackdrop.hidden && state.groups.includes('Работа')
+        && !!el.notesList.querySelector('.note-group[data-group="Работа"]'));
+
+      el.newGroupBtn.click();
+      await sleep(20);
+      el.modalInput.value = 'работа';
+      el.modalOkBtn.click();
+      assert('duplicateGroupRejected', !el.modalBackdrop.hidden && !el.modalError.hidden
+        && state.groups.filter((g) => g.toLowerCase() === 'работа').length === 1);
+      el.modalCancelBtn.click();
+      assert('groupModalCancelCloses', el.modalBackdrop.hidden);
+
+      assignNoteToGroup(alignNote.id, 'Работа');
+      const inGroupItem = el.notesList.querySelector('.note-group[data-group="Работа"] .note-item[data-id="' + alignNote.id + '"]');
+      assert('noteAssignedToGroupShownInside', !!inGroupItem && alignNote.group === 'Работа');
+
+      const workGroupEl = el.notesList.querySelector('.note-group[data-group="Работа"]');
+      workGroupEl.querySelector('.group-header').click();
+      const collapsedNow = el.notesList.querySelector('.note-group[data-group="Работа"]').classList.contains('collapsed');
+      el.notesList.querySelector('.note-group[data-group="Работа"] .group-header').click();
+      assert('groupCollapseToggles', collapsedNow && !el.notesList.querySelector('.note-group[data-group="Работа"]').classList.contains('collapsed'));
+
+      createGroup('Временная');
+      renameGroup('Временная', 'Проекты');
+      const otherNote = state.notes.find((n) => n.id !== alignNote.id);
+      const countBeforeGroupDelete = state.notes.length;
+      assignNoteToGroup(otherNote.id, 'Проекты');
+      deleteGroup('Проекты');
+      assert('renameAndDeleteGroupSafeForNotes',
+        !state.groups.includes('Временная') && !state.groups.includes('Проекты')
+        && state.notes.length === countBeforeGroupDelete
+        && state.notes.every((n) => n.group !== 'Проекты'));
+
+      // Поиск работает и в сгруппированном режиме
+      el.searchInput.value = 'Отчёт за декабрь';
+      el.searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      assert('searchWorksWhenGrouped', el.notesList.querySelectorAll('.note-item').length === 1
+        && !!el.notesList.querySelector('.note-group[data-group="Работа"] .note-item'));
+      el.searchInput.value = '';
+      el.searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const ctxTarget = el.notesList.querySelector('.note-item[data-id="' + alignNote.id + '"]');
+      ctxTarget.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 }));
+      assert('contextMenuOpensOnRightClick', !!document.querySelector('.context-menu'));
+      closeContextMenu();
+      assert('contextMenuCloses', !document.querySelector('.context-menu'));
+
+      el.toggleGroupingBtn.click();
+      assert('groupingOffRestoresFlatListKeepingMembership',
+        state.groupingEnabled === false
+        && el.notesList.querySelectorAll('.note-group').length === 0
+        && el.notesList.querySelectorAll('.note-item').length === state.notes.length
+        && alignNote.group === 'Работа');
+
+      el.toggleGroupingBtn.click();
+      assert('groupingReenabled', state.groupingEnabled === true && el.notesList.querySelectorAll('.note-group').length >= 2);
+
+      // 15. Тёмная тема: включение/выключение, читаемость и сохранение выбора
+      const contrastRatio = (fg, bg) => {
+        const lum = (rgb) => {
+          const nums = rgb.match(/\d+(?:\.\d+)?/g).slice(0, 3).map((v) => Number(v) / 255)
+            .map((c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+          return 0.2126 * nums[0] + 0.7152 * nums[1] + 0.0722 * nums[2];
+        };
+        const l1 = lum(fg), l2 = lum(bg);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const mainBg = () => getComputedStyle(document.querySelector('.main')).backgroundColor;
+      const lightBgBefore = mainBg();
+      assert('lightThemeIsDefaultInFreshSession', state.theme === 'light' && lightBgBefore === 'rgb(252, 252, 250)');
+
+      el.themeToggleBtn.click();
+      await sleep(160);
+      const darkMainBg = mainBg();
+      const darkEditorColor = getComputedStyle(el.editor).color;
+      const darkSidebarBg = getComputedStyle(el.sidebar).backgroundColor;
+      const activePreviewColor = getComputedStyle(el.notesList.querySelector('.note-item.active .note-preview')).color;
+      assert('darkThemeAppliesColors', state.theme === 'dark'
+        && document.documentElement.dataset.theme === 'dark'
+        && el.themeToggleBtn.getAttribute('aria-pressed') === 'true'
+        && !el.themeIconSun.hidden && el.themeIconMoon.hidden
+        && darkMainBg === 'rgb(31, 31, 30)'
+        && darkSidebarBg === 'rgb(24, 24, 23)'
+        && darkMainBg !== lightBgBefore);
+      assert('darkThemeTextContrastReadable', contrastRatio(darkEditorColor, darkMainBg) >= 10
+        && contrastRatio(activePreviewColor, darkSidebarBg) >= 4.5);
+
+      el.themeToggleBtn.click();
+      assert('lightThemeRestoredOnToggleOff', state.theme === 'light'
+        && document.documentElement.dataset.theme === 'light'
+        && el.themeToggleBtn.getAttribute('aria-pressed') === 'false'
+        && mainBg() === lightBgBefore
+        && localStorage.getItem('minimal-notes-theme') === 'light');
+
+      // Оставляем тёмную тему включённой перед перезагрузкой — проверим восстановление с диска.
+      el.themeToggleBtn.click();
+      await sleep(160);
+      assert('darkThemeReadyForReloadPersistence', state.theme === 'dark' && mainBg() === darkMainBg);
+
       // Сохраняем финальное состояние на диск перед перезагрузкой
       hideToast();
-      state.activeId = state.notes.find((n) => n.html.includes('Купить хлеб')).id;
+      closeContextMenu();
+      state.activeId = alignNote.id;
       renderList();
       loadEditor();
       el.editor.dataset.loadedFor = state.activeId;
+      updateToolbarStates();
       syncCurrentFromEditor();
       const savedOk = await persistNow();
       assert('persistToDiskOk', savedOk);
 
       sessionStorage.setItem('__smokeExpected', JSON.stringify({
         notes: state.notes.map((n) => ({ id: n.id, html: n.html })),
-        activeId: state.activeId
+        activeId: state.activeId,
+        theme: state.theme,
+        groupingEnabled: state.groupingEnabled,
+        customTitle: alignNote.title,
+        groupName: alignNote.group
       }));
     } catch (err) {
       errors.push('Exception: ' + (err && err.stack ? err.stack : String(err)));
@@ -1267,16 +2189,42 @@
 
   window.__NOTES_AFTER_RELOAD__ = () => {
     const expected = JSON.parse(sessionStorage.getItem('__smokeExpected') || '{"notes":[],"activeId":null}');
-    const uiRestored = el.editor.dataset.loadedFor === expected.activeId
-      && el.editor.innerHTML.includes('Купить хлеб')
-      && !!el.editor.querySelector('mark')
-      && el.editor.querySelectorAll('.todo').length === 1
-      && !!el.editor.querySelector('ul li')
-      && state.activeId === expected.activeId;
+    const activeNote = getActiveNote();
+    const paragraphs = el.editor.querySelectorAll('p');
+    const firstP = paragraphs[0] || null;
+    const secondP = paragraphs[1] || null;
+    const activeTitleEl = el.notesList.querySelector('.note-item.active .note-title');
+
+    const uiChecks = {
+      baseContentRestored: el.editor.dataset.loadedFor === expected.activeId
+        && state.activeId === expected.activeId
+        && state.notes.length === expected.notes.length
+        && state.notes.some((n) => n.html.includes('Купить хлеб') && n.html.includes('<mark>') && n.html.includes('<ul>')),
+      manualTitleRestored: !!activeNote && activeNote.title === expected.customTitle
+        && !!activeTitleEl && activeTitleEl.textContent === expected.customTitle,
+      groupingStateRestored: state.groupingEnabled === expected.groupingEnabled
+        && el.toggleGroupingBtn.getAttribute('aria-pressed') === String(expected.groupingEnabled)
+        && el.notesList.querySelectorAll('.note-group').length >= 2
+        && !!activeNote && activeNote.group === expected.groupName
+        && !!el.notesList.querySelector('.note-group[data-group="' + expected.groupName + '"] .note-item.active'),
+      alignmentRestored: !!activeNote && !!firstP && !!secondP
+        && getComputedStyle(firstP).textAlign === 'right'
+        && getComputedStyle(secondP).textAlign === 'center'
+        && /text-align:\s*right/.test(activeNote.html),
+      themeRestored: state.theme === expected.theme
+        && document.documentElement.dataset.theme === expected.theme
+        && getComputedStyle(document.querySelector('.main')).backgroundColor === 'rgb(31, 31, 30)'
+        && el.themeToggleBtn.getAttribute('aria-pressed') === 'true'
+    };
+    const uiRestored = Object.values(uiChecks).every(Boolean);
     return {
       ok: uiRestored,
       uiRestored,
-      expected: expected.notes
+      uiChecks,
+      expected: expected.notes,
+      expectedTheme: expected.theme,
+      expectedGrouping: expected.groupingEnabled,
+      expectedActiveMeta: { id: expected.activeId, title: expected.customTitle, group: expected.groupName }
     };
   };
 
