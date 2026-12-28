@@ -1,6 +1,6 @@
 {
   "name": "minimal-notes",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Максимально простое приложение для заметок с минималистичным дизайном",
   "main": "main.js",
   "scripts": {

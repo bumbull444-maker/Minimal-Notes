@@ -2,12 +2,17 @@ const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { createUpdater } = require('./updater');
 
 const isSmokeTest = process.argv.includes('--smoke-test');
 const isScreenshot = process.argv.includes('--screenshot');
 
 // Тестовые и демо-режимы работают во временной папке и не трогают настоящие заметки пользователя.
-if (isSmokeTest || isScreenshot) {
+const dataDirArg = process.argv.find((a) => a.startsWith('--user-data-dir='));
+const customDataDir = dataDirArg ? dataDirArg.slice('--user-data-dir='.length) : process.env.NOTES_USER_DATA_DIR;
+if (customDataDir) {
+  app.setPath('userData', path.resolve(customDataDir));
+} else if (isSmokeTest || isScreenshot) {
   const tag = isSmokeTest ? 'minimal-notes-smoke' : 'minimal-notes-shot';
   app.setPath('userData', path.join(os.tmpdir(), `${tag}-${process.pid}`));
 } else {
@@ -31,6 +36,14 @@ function getInitialBackground() {
 let mainWindow = null;
 let lastState = null;
 
+const updater = createUpdater({
+  app,
+  ipcMain,
+  getWindow: () => mainWindow,
+  modeOverride: process.env.NOTES_UPDATE_MODE || undefined
+});
+updater.registerIpc();
+
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = filePath + '.tmp';
@@ -48,7 +61,7 @@ function createWindow() {
     icon: path.join(__dirname, 'icon.ico'),
     backgroundColor: getInitialBackground(),
     autoHideMenuBar: true,
-    show: !isSmokeTest,
+    show: !isSmokeTest && !isScreenshot && process.env.NOTES_HIDDEN !== '1',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -59,6 +72,10 @@ function createWindow() {
 
   const loadOptions = isScreenshot ? { query: { demo: '1' } } : undefined;
   mainWindow.loadFile(path.join(__dirname, 'index.html'), loadOptions);
+  mainWindow.on('closed', () => {
+    updater.cancelActive();
+    mainWindow = null;
+  });
 
   mainWindow.webContents.on('console-message', (event) => {
     const message = typeof event === 'object' ? event.message : arguments[1];
@@ -77,6 +94,9 @@ function createWindow() {
           await mainWindow.webContents.executeJavaScript(
             'new Promise((resolve) => { const check = () => window.__NOTES_READY__ ? resolve(true) : setTimeout(check, 30); check(); })'
           );
+          // Разворачиваем содержимое до 1920×1080 (имитация полноэкранного режима) и проверяем поля после перезапуска.
+          mainWindow.setContentSize(1920, 1080);
+          await new Promise((r) => setTimeout(r, 150));
           const check = await mainWindow.webContents.executeJavaScript('window.__NOTES_AFTER_RELOAD__()');
           const onDisk = JSON.parse(fs.readFileSync(notesFile(), 'utf8'));
           const expected = check.expected || [];
@@ -87,11 +107,15 @@ function createWindow() {
           const meta = check.expectedActiveMeta;
           const metaNote = meta ? diskNotes.find((n) => n.id === meta.id) : null;
           check.metaExact = !!metaNote && metaNote.title === meta.title && metaNote.group === meta.group;
+          const expL = check.expectedLayout;
+          const diskL = onDisk.pageLayout;
+          check.layoutDiskExact = !!diskL && !!expL && ['left', 'right', 'top', 'width', 'position'].every((k) => diskL[k] === expL[k]);
           delete check.expected;
           delete check.expectedTheme;
           delete check.expectedGrouping;
           delete check.expectedActiveMeta;
-          check.ok = check.ok && check.metaExact;
+          delete check.expectedLayout;
+          check.ok = check.ok && check.metaExact && check.layoutDiskExact;
           check.ok = check.ok && check.uiRestored && check.diskExact && check.themeExact;
           reportSmoke('SMOKE_RESULT:' + JSON.stringify(check), check.ok ? 0 : 1);
         } catch (err) {
@@ -103,6 +127,9 @@ function createWindow() {
         await mainWindow.webContents.executeJavaScript(
           'new Promise((resolve) => { const check = () => window.__NOTES_READY__ ? resolve(true) : setTimeout(check, 30); check(); })'
         );
+        // Широкое окно (как развёрнутый / полноэкранный режим Full HD), чтобы проверить, что текст не висит по центру.
+        mainWindow.setContentSize(1920, 1080);
+        await new Promise((r) => setTimeout(r, 150));
         const result = await mainWindow.webContents.executeJavaScript('window.__NOTES_SMOKE__()');
         if (!result.ok) {
           reportSmoke('SMOKE_RESULT:' + JSON.stringify(result), 1);
@@ -112,6 +139,33 @@ function createWindow() {
         mainWindow.loadFile(path.join(__dirname, 'index.html'), { query: { reloaded: '1' } });
       } catch (err) {
         reportSmoke('SMOKE_ERROR:' + String(err && err.stack ? err.stack : err), 1);
+      }
+    });
+  }
+
+  // Служебная проверка после автоперезапуска при обновлении: записать версию процесса и выйти.
+  const reportArg = process.argv.find((a) => a.startsWith('--report-version-to='));
+  if (reportArg && !isSmokeTest) {
+    const target = reportArg.slice('--report-version-to='.length);
+    mainWindow.webContents.on('did-finish-load', async () => {
+      try {
+        await mainWindow.webContents.executeJavaScript(
+          'new Promise((resolve) => { const check = () => window.__NOTES_READY__ ? resolve(true) : setTimeout(check, 30); check(); })'
+        );
+        const notesOnDisk = fs.existsSync(notesFile()) ? JSON.parse(fs.readFileSync(notesFile(), 'utf8')) : { notes: [] };
+        fs.writeFileSync(target, JSON.stringify({
+          ok: true,
+          version: app.getVersion(),
+          pid: process.pid,
+          isPackaged: app.isPackaged,
+          notesCount: Array.isArray(notesOnDisk.notes) ? notesOnDisk.notes.length : 0,
+          theme: notesOnDisk.theme || null,
+          pageLayout: notesOnDisk.pageLayout || null
+        }), 'utf8');
+        cleanupTempAndExit(0);
+      } catch (err) {
+        try { fs.writeFileSync(target, JSON.stringify({ ok: false, error: String(err) }), 'utf8'); } catch (_) {}
+        cleanupTempAndExit(1);
       }
     });
   }
@@ -175,6 +229,8 @@ function buildMenu() {
         { label: 'Переименовать заметку', accelerator: 'F2', click: send('note:rename') },
         { label: 'Экспорт текущей заметки…', accelerator: 'CmdOrCtrl+Shift+E', click: send('note:export') },
         { type: 'separator' },
+        { id: 'check-updates', label: 'Проверить обновления…', click: send('app:check-updates') },
+        { type: 'separator' },
         { label: 'Выход', role: 'quit' }
       ]
     },
@@ -196,7 +252,9 @@ function buildMenu() {
         { label: 'По левому краю', accelerator: 'CmdOrCtrl+L', click: send('format:align-left') },
         { label: 'По центру', accelerator: 'CmdOrCtrl+E', click: send('format:align-center') },
         { label: 'По правому краю', accelerator: 'CmdOrCtrl+R', click: send('format:align-right') },
-        { label: 'По ширине', accelerator: 'CmdOrCtrl+J', click: send('format:align-justify') }
+        { label: 'По ширине', accelerator: 'CmdOrCtrl+J', click: send('format:align-justify') },
+        { type: 'separator' },
+        { id: 'page-margins', label: 'Поля и ширина текста…', accelerator: 'CmdOrCtrl+Shift+M', click: send('format:margins') }
       ]
     },
     {
@@ -248,7 +306,12 @@ ipcMain.handle('notes:export', async (_event, { defaultName, text, markdown }) =
 });
 
 app.whenReady().then(() => {
-  if (!isSmokeTest && !isScreenshot) buildMenu();
+  if (!isSmokeTest && !isScreenshot) {
+    buildMenu();
+    // Тихая проверка обновлений в фоне: через несколько секунд после старта и затем раз в 6 часов.
+    setTimeout(() => updater.checkSilently(), 4000).unref();
+    setInterval(() => updater.checkSilently(), 6 * 60 * 60 * 1000).unref();
+  }
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

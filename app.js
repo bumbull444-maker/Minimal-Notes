@@ -2,16 +2,57 @@
   'use strict';
 
   const STORAGE_KEY = 'minimal-notes-v1';
+  const LAYOUT_CACHE_KEY = 'minimal-notes-page-layout';
+  const DEFAULT_PAGE_LAYOUT = { left: 40, right: 40, top: 32, width: 1200, position: 'left' };
   const hasDesktop = !!window.notesAPI;
   const urlParams = new URLSearchParams(location.search);
   const isDemoSeed = urlParams.get('demo') === '1';
 
-  // Применяем сохранённую тему до первой отрисовки, чтобы не было вспышки светлого экрана.
+  function clampInt(val, min, max, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+
+  function normalizePageLayout(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const width = src.width !== undefined && src.width !== null && Number(src.width) === 0
+      ? 0
+      : clampInt(src.width, 600, 2400, DEFAULT_PAGE_LAYOUT.width);
+    return {
+      left: clampInt(src.left, 0, 500, DEFAULT_PAGE_LAYOUT.left),
+      right: clampInt(src.right, 0, 500, DEFAULT_PAGE_LAYOUT.right),
+      top: clampInt(src.top, 0, 200, DEFAULT_PAGE_LAYOUT.top),
+      width,
+      position: src.position === 'center' || src.position === 'right' ? src.position : 'left'
+    };
+  }
+
+  function writePageLayoutVars(layout) {
+    const s = document.documentElement.style;
+    s.setProperty('--page-left', layout.left + 'px');
+    s.setProperty('--page-right', layout.right + 'px');
+    s.setProperty('--page-top', layout.top + 'px');
+    s.setProperty('--page-max-width', layout.width > 0 ? layout.width + 'px' : 'none');
+    s.setProperty('--page-ml', layout.position === 'left' ? `min(${layout.left}px, max(0px, calc(100% - 100px)))` : 'auto');
+    s.setProperty('--page-mr', layout.position === 'right' ? `min(${layout.right}px, max(0px, calc(100% - 100px)))` : 'auto');
+  }
+
+  function readCachedPageLayout() {
+    try {
+      const raw = localStorage.getItem(LAYOUT_CACHE_KEY);
+      if (raw) return normalizePageLayout(JSON.parse(raw));
+    } catch (_) {}
+    return { ...DEFAULT_PAGE_LAYOUT };
+  }
+
+  // Применяем сохранённую тему и поля до первой отрисовки, чтобы не было вспышки и скачка вёрстки.
   try {
     const cachedTheme = localStorage.getItem('minimal-notes-theme');
     if (cachedTheme === 'dark' || cachedTheme === 'light') {
       document.documentElement.dataset.theme = cachedTheme;
     }
+    writePageLayoutVars(readCachedPageLayout());
   } catch (_) {}
 
   const el = {
@@ -44,8 +85,35 @@
     counts: document.getElementById('counts'),
     toast: document.getElementById('toast'),
     toastText: document.getElementById('toastText'),
-    toastAction: document.getElementById('toastAction')
+    toastAction: document.getElementById('toastAction'),
+    pageLayoutBtn: document.getElementById('pageLayoutBtn'),
+    pageLayoutPopover: document.getElementById('pageLayoutPopover'),
+    layoutPosGroup: document.getElementById('layoutPosGroup'),
+    layoutLeftRange: document.getElementById('layoutLeftRange'),
+    layoutLeftVal: document.getElementById('layoutLeftVal'),
+    layoutRightRange: document.getElementById('layoutRightRange'),
+    layoutRightVal: document.getElementById('layoutRightVal'),
+    layoutTopRange: document.getElementById('layoutTopRange'),
+    layoutTopVal: document.getElementById('layoutTopVal'),
+    layoutWidthRange: document.getElementById('layoutWidthRange'),
+    layoutWidthVal: document.getElementById('layoutWidthVal'),
+    layoutFullWidthBtn: document.getElementById('layoutFullWidthBtn'),
+    layoutResetBtn: document.getElementById('layoutResetBtn'),
+    layoutCloseBtn: document.getElementById('layoutCloseBtn'),
+    updateBtn: document.getElementById('updateBtn'),
+    updateModalBackdrop: document.getElementById('updateModalBackdrop'),
+    updateModalTitle: document.getElementById('updateModalTitle'),
+    updateModalBody: document.getElementById('updateModalBody'),
+    updateNotes: document.getElementById('updateNotes'),
+    updateProgressWrap: document.getElementById('updateProgressWrap'),
+    updateProgressFill: document.getElementById('updateProgressFill'),
+    updateProgressText: document.getElementById('updateProgressText'),
+    updateError: document.getElementById('updateError'),
+    updateCloseBtn: document.getElementById('updateCloseBtn'),
+    updateActionBtn: document.getElementById('updateActionBtn')
   };
+
+  const initialLayout = readCachedPageLayout();
 
   const state = {
     notes: [],
@@ -54,8 +122,11 @@
     groups: [],
     groupingEnabled: false,
     theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
-    collapsedGroups: {}
+    collapsedGroups: {},
+    pageLayout: initialLayout
   };
+
+  let lastNonZeroWidth = initialLayout.width > 0 ? initialLayout.width : DEFAULT_PAGE_LAYOUT.width;
 
   let saveTimer = null;
   let toastTimer = null;
@@ -239,7 +310,8 @@
       notes: state.notes,
       groups: [...state.groups],
       groupingEnabled: state.groupingEnabled,
-      theme: state.theme
+      theme: state.theme,
+      pageLayout: { ...state.pageLayout }
     };
   }
 
@@ -248,7 +320,10 @@
     saveTimer = null;
     const payload = buildPayload();
     try {
-      try { localStorage.setItem('minimal-notes-theme', state.theme); } catch (_) {}
+      try {
+        localStorage.setItem('minimal-notes-theme', state.theme);
+        localStorage.setItem(LAYOUT_CACHE_KEY, JSON.stringify(state.pageLayout));
+      } catch (_) {}
       if (hasDesktop) {
         await window.notesAPI.save(payload);
       } else {
@@ -1091,6 +1166,398 @@
     applyTheme(state.theme === 'dark' ? 'light' : 'dark', true);
   }
 
+  // ── Поля и ширина текста ───────────────────────────────────
+
+  function syncPageLayoutControls() {
+    if (!el.layoutLeftRange) return;
+    const l = state.pageLayout;
+    el.layoutLeftRange.value = String(l.left);
+    el.layoutLeftVal.textContent = l.left + ' px';
+    el.layoutRightRange.value = String(l.right);
+    el.layoutRightVal.textContent = l.right + ' px';
+    el.layoutTopRange.value = String(l.top);
+    el.layoutTopVal.textContent = l.top + ' px';
+    const isFullWidth = l.width === 0;
+    el.layoutWidthRange.disabled = isFullWidth;
+    el.layoutWidthRange.value = String(isFullWidth ? lastNonZeroWidth : l.width);
+    el.layoutWidthVal.textContent = isFullWidth ? 'Во всю ширину' : l.width + ' px';
+    el.layoutFullWidthBtn.classList.toggle('active', isFullWidth);
+    el.layoutFullWidthBtn.setAttribute('aria-pressed', String(isFullWidth));
+    el.layoutPosGroup.querySelectorAll('[data-pos]').forEach((btn) => {
+      const active = btn.dataset.pos === l.position;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function applyPageLayout(patch, persistMode = false) {
+    const next = normalizePageLayout({ ...state.pageLayout, ...(patch || {}) });
+    state.pageLayout = next;
+    if (next.width > 0) lastNonZeroWidth = next.width;
+    writePageLayoutVars(next);
+    try { localStorage.setItem(LAYOUT_CACHE_KEY, JSON.stringify(next)); } catch (_) {}
+    syncPageLayoutControls();
+    if (persistMode === 'now' || persistMode === true) persistNow();
+    else if (persistMode === 'schedule') scheduleSave();
+    return next;
+  }
+
+  function positionPageLayoutPopover() {
+    if (!el.pageLayoutPopover || el.pageLayoutPopover.hidden || !el.pageLayoutBtn) return;
+    const rect = el.pageLayoutBtn.getBoundingClientRect();
+    const w = el.pageLayoutPopover.offsetWidth || 300;
+    const h = el.pageLayoutPopover.offsetHeight || 440;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.right - w));
+    const top = Math.max(8, Math.min(window.innerHeight - h - 8, rect.bottom + 8));
+    el.pageLayoutPopover.style.left = Math.round(left) + 'px';
+    el.pageLayoutPopover.style.top = Math.round(top) + 'px';
+  }
+
+  function openPageLayoutPopover() {
+    closeContextMenu();
+    syncPageLayoutControls();
+    el.pageLayoutPopover.hidden = false;
+    el.pageLayoutBtn.classList.add('active');
+    el.pageLayoutBtn.setAttribute('aria-expanded', 'true');
+    positionPageLayoutPopover();
+  }
+
+  function closePageLayoutPopover(save = true) {
+    if (!el.pageLayoutPopover || el.pageLayoutPopover.hidden) return;
+    el.pageLayoutPopover.hidden = true;
+    el.pageLayoutBtn.classList.remove('active');
+    el.pageLayoutBtn.setAttribute('aria-expanded', 'false');
+    if (save) persistNow();
+  }
+
+  function togglePageLayoutPopover() {
+    if (el.pageLayoutPopover.hidden) openPageLayoutPopover();
+    else closePageLayoutPopover(true);
+  }
+
+  // ── Обновление приложения ──────────────────────────────────
+
+  const updateUi = {
+    status: 'idle', // idle | checking | uptodate | available | downloading | applying | restarting | error
+    info: null,
+    error: '',
+    progress: { percent: 0, text: '' },
+    retryKind: 'check'
+  };
+  let appVersion = '1.2.0';
+  let updateModalSeq = 0;
+  let updateNotifiedVersion = null;
+
+  function updateSupported() {
+    return hasDesktop && !!(window.notesAPI && window.notesAPI.checkUpdates);
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+
+  function formatMbShort(bytes) {
+    if (!bytes || bytes <= 0) return '';
+    return (bytes / (1024 * 1024)).toFixed(1).replace('.', ',') + ' МБ';
+  }
+
+  function cleanReleaseNotes(text) {
+    return String(text || '')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, 1600);
+  }
+
+  function renderUpdateBtn() {
+    if (!updateSupported() || !el.updateBtn) return;
+    if (updateUi.status === 'downloading' && el.updateModalBackdrop.hidden) {
+      el.updateBtn.textContent = 'Загрузка ' + (updateUi.progress.percent || 0) + '%';
+      el.updateBtn.classList.add('has-update');
+      el.updateBtn.title = 'Идёт загрузка обновления — нажмите, чтобы открыть окно загрузки';
+      return;
+    }
+    if (updateUi.info && updateUi.info.updateAvailable) {
+      el.updateBtn.textContent = 'Доступна v' + updateUi.info.latestVersion;
+      el.updateBtn.classList.add('has-update');
+      el.updateBtn.title = 'Доступна новая версия v' + updateUi.info.latestVersion + ' — нажмите, чтобы обновить';
+      return;
+    }
+    el.updateBtn.textContent = 'v' + appVersion;
+    el.updateBtn.classList.remove('has-update');
+    el.updateBtn.title = 'Версия приложения — проверить обновления';
+  }
+
+  function renderUpdateModal() {
+    if (!el.updateModalBackdrop) return;
+    const info = updateUi.info || {};
+    const latest = info.latestVersion || '';
+    const st = updateUi.status;
+    let title = 'Обновление приложения';
+    let bodyHtml = '';
+    let notesText = '';
+    let showProgress = false;
+    let actionLabel = '';
+    let actionPrimary = true;
+    let actionDisabled = false;
+    let closeLabel = 'Закрыть';
+    let closeDisabled = false;
+
+    if (st === 'checking') {
+      title = 'Проверка обновлений';
+      bodyHtml = 'Проверяем наличие новой версии на GitHub…';
+    } else if (st === 'uptodate') {
+      bodyHtml = '<b>У вас установлена последняя версия</b><div class="update-sub">Текущая версия: v' + escapeHtml(appVersion) + '. Новых релизов на GitHub нет.</div>';
+      actionLabel = 'Проверить ещё раз';
+    } else if (st === 'available') {
+      title = 'Доступна новая версия';
+      const sizeMb = formatMbShort(info.downloadBytes);
+      let modeNote = '';
+      if (info.mode === 'source') {
+        modeNote = 'Обновление скачается и установится прямо здесь, после чего программа сама перезапустится. Ваши заметки не затрагиваются.';
+      } else if (info.mode === 'portable') {
+        modeNote = 'Скачается новая портативная версия' + (sizeMb ? ' (' + sizeMb + ')' : '') + ', заменит текущий файл Portable и сразу откроется.';
+      } else {
+        modeNote = 'Скачается установщик' + (sizeMb ? ' (' + sizeMb + ')' : '') + ' и установит новую версию автоматически. Программа перезапустится сама.';
+      }
+      bodyHtml = '<b>Доступна версия v' + escapeHtml(latest) + '</b> (у вас v' + escapeHtml(info.currentVersion || appVersion) + ')'
+        + '<div class="update-sub">' + escapeHtml(modeNote) + '</div>';
+      notesText = cleanReleaseNotes(info.notes);
+      actionLabel = 'Обновить до v' + latest;
+      closeLabel = 'Позже';
+    } else if (st === 'downloading') {
+      title = 'Загрузка обновления';
+      bodyHtml = 'Скачиваем обновление… Заметки сохраняются автоматически.';
+      showProgress = true;
+      actionLabel = 'Отмена';
+      actionPrimary = false;
+      closeLabel = 'Скрыть';
+    } else if (st === 'applying') {
+      title = 'Установка обновления';
+      bodyHtml = 'Сохраняем заметки и устанавливаем новую версию…';
+      showProgress = true;
+      closeLabel = 'Подождите…';
+      closeDisabled = true;
+    } else if (st === 'restarting') {
+      title = 'Перезапуск приложения';
+      bodyHtml = 'Всё готово! «Заметки» перезапускаются на новой версии.';
+      closeLabel = 'Перезапуск…';
+      closeDisabled = true;
+    } else if (st === 'error') {
+      bodyHtml = 'Не удалось выполнить операцию с обновлением.';
+      actionLabel = 'Повторить';
+    }
+
+    el.updateModalTitle.textContent = title;
+    el.updateModalBody.innerHTML = bodyHtml;
+    el.updateNotes.textContent = notesText;
+    el.updateNotes.hidden = !notesText;
+    el.updateProgressWrap.hidden = !showProgress;
+    const pct = Math.max(0, Math.min(100, Math.round(updateUi.progress.percent || 0)));
+    el.updateProgressFill.style.width = pct + '%';
+    el.updateProgressText.textContent = updateUi.progress.text || (pct + '%');
+    el.updateError.hidden = !updateUi.error || st !== 'error';
+    el.updateError.textContent = st === 'error' ? (updateUi.error || 'Неизвестная ошибка') : '';
+    el.updateActionBtn.hidden = !actionLabel;
+    el.updateActionBtn.textContent = actionLabel || '';
+    el.updateActionBtn.disabled = actionDisabled;
+    el.updateActionBtn.classList.toggle('primary-btn', actionPrimary);
+    el.updateCloseBtn.textContent = closeLabel;
+    el.updateCloseBtn.disabled = closeDisabled;
+  }
+
+  function openUpdateModal({ autoStart = false } = {}) {
+    if (!updateSupported()) return;
+    closeContextMenu();
+    closePageLayoutPopover(false);
+    el.updateModalBackdrop.hidden = false;
+    if (autoStart) {
+      if (updateUi.info && updateUi.info.updateAvailable) runDownloadAndInstall();
+      else runUpdateCheck(true);
+      return;
+    }
+    if (updateUi.status === 'downloading' || updateUi.status === 'applying' || updateUi.status === 'restarting') {
+      renderUpdateModal();
+      renderUpdateBtn();
+      return;
+    }
+    runUpdateCheck(false);
+  }
+
+  function closeUpdateModal() {
+    if (updateUi.status === 'applying' || updateUi.status === 'restarting') return;
+    el.updateModalBackdrop.hidden = true;
+    renderUpdateBtn();
+  }
+
+  async function runUpdateCheck(autoContinue) {
+    if (!updateSupported()) return;
+    const seq = ++updateModalSeq;
+    updateUi.status = 'checking';
+    updateUi.error = '';
+    updateUi.retryKind = 'check';
+    renderUpdateModal();
+    renderUpdateBtn();
+    let res;
+    try {
+      res = await window.notesAPI.checkUpdates();
+    } catch (err) {
+      res = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+    if (seq !== updateModalSeq) return;
+    if (!res || !res.ok) {
+      updateUi.status = 'error';
+      updateUi.error = (res && res.error) || 'Не удалось проверить обновления. Проверьте подключение к интернету.';
+      updateUi.retryKind = 'check';
+      renderUpdateModal();
+      renderUpdateBtn();
+      return;
+    }
+    const info = res.info || {};
+    appVersion = info.currentVersion || appVersion;
+    updateUi.info = info;
+    if (info.updateAvailable) {
+      updateUi.status = 'available';
+      renderUpdateModal();
+      renderUpdateBtn();
+      if (autoContinue) runDownloadAndInstall();
+    } else {
+      updateUi.status = 'uptodate';
+      renderUpdateModal();
+      renderUpdateBtn();
+    }
+  }
+
+  async function runDownloadAndInstall() {
+    if (!updateSupported()) return;
+    if (updateUi.status === 'downloading' || updateUi.status === 'applying' || updateUi.status === 'restarting') return;
+    const seq = ++updateModalSeq;
+    updateUi.status = 'downloading';
+    updateUi.error = '';
+    updateUi.progress = { percent: 0, text: 'Подготовка загрузки…' };
+    updateUi.retryKind = 'download';
+    renderUpdateModal();
+    renderUpdateBtn();
+
+    let dl;
+    try {
+      dl = await window.notesAPI.downloadUpdate();
+    } catch (err) {
+      dl = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+    if (dl && dl.cancelled) {
+      updateUi.status = updateUi.info && updateUi.info.updateAvailable ? 'available' : 'idle';
+      renderUpdateModal();
+      renderUpdateBtn();
+      showToast('Загрузка обновления отменена');
+      return;
+    }
+    if (seq !== updateModalSeq) return;
+    if (!dl || !dl.ok) {
+      if (dl && dl.upToDate) {
+        updateUi.status = 'uptodate';
+        updateUi.info = { ...(updateUi.info || {}), updateAvailable: false };
+      } else {
+        updateUi.status = 'error';
+        updateUi.error = (dl && dl.error) || 'Не удалось скачать обновление';
+        updateUi.retryKind = 'download';
+      }
+      renderUpdateModal();
+      renderUpdateBtn();
+      return;
+    }
+
+    // Файлы скачаны и проверены — сохраняем заметки на диск до начала установки.
+    updateUi.status = 'applying';
+    updateUi.progress = { percent: 100, text: 'Файлы загружены. Сохраняем заметки и устанавливаем…' };
+    renderUpdateModal();
+    renderUpdateBtn();
+    syncCurrentFromEditor();
+    await persistNow();
+
+    let ap;
+    try {
+      ap = await window.notesAPI.applyUpdate();
+    } catch (err) {
+      ap = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+    if (seq !== updateModalSeq) return;
+    if (!ap || !ap.ok) {
+      updateUi.status = 'error';
+      updateUi.error = (ap && ap.error) || 'Не удалось установить обновление';
+      updateUi.retryKind = 'download';
+      renderUpdateModal();
+      renderUpdateBtn();
+      return;
+    }
+
+    updateUi.status = 'restarting';
+    renderUpdateModal();
+    renderUpdateBtn();
+    try {
+      if (ap.restartNeeded) await window.notesAPI.restartApp();
+      else if (ap.externalInstaller) await window.notesAPI.quitForUpdate();
+    } catch (_) {}
+  }
+
+  function handleUpdateAction() {
+    const st = updateUi.status;
+    if (st === 'uptodate') runUpdateCheck(false);
+    else if (st === 'available') runDownloadAndInstall();
+    else if (st === 'downloading') {
+      if (window.notesAPI.cancelUpdateDownload) window.notesAPI.cancelUpdateDownload().catch(() => {});
+    } else if (st === 'error') {
+      if (updateUi.retryKind === 'download') runDownloadAndInstall();
+      else runUpdateCheck(false);
+    }
+  }
+
+  function initUpdates() {
+    if (!updateSupported()) return;
+    el.updateBtn.hidden = false;
+    el.updateBtn.textContent = 'v' + appVersion;
+    if (window.notesAPI.getVersion) {
+      window.notesAPI.getVersion().then((v) => {
+        if (v) { appVersion = String(v); renderUpdateBtn(); }
+      }).catch(() => {});
+    }
+
+    el.updateBtn.addEventListener('click', () => openUpdateModal({}));
+    el.updateCloseBtn.addEventListener('click', closeUpdateModal);
+    el.updateActionBtn.addEventListener('click', handleUpdateAction);
+    el.updateModalBackdrop.addEventListener('mousedown', (e) => {
+      if (e.target === el.updateModalBackdrop) closeUpdateModal();
+    });
+
+    if (window.notesAPI.onUpdateProgress) {
+      window.notesAPI.onUpdateProgress((p) => {
+        if (updateUi.status !== 'downloading' || !p) return;
+        updateUi.progress = p;
+        if (!el.updateModalBackdrop.hidden) renderUpdateModal();
+        renderUpdateBtn();
+      });
+    }
+
+    if (window.notesAPI.onUpdateEvent) {
+      window.notesAPI.onUpdateEvent((ev) => {
+        if (!ev || ev.type !== 'available' || !ev.info) return;
+        appVersion = ev.info.currentVersion || appVersion;
+        updateUi.info = ev.info;
+        renderUpdateBtn();
+        if (updateNotifiedVersion !== ev.info.latestVersion) {
+          updateNotifiedVersion = ev.info.latestVersion;
+          showToast(
+            'Доступна новая версия ' + ev.info.latestVersion + ' — можно обновить прямо в приложении',
+            'Обновить',
+            () => openUpdateModal({ autoStart: true })
+          );
+        }
+      });
+    }
+  }
+
   // ── Переименование заметок ─────────────────────────────────
 
   function renameNote(id, newTitle) {
@@ -1481,6 +1948,31 @@
     el.toggleGroupingBtn.addEventListener('click', toggleGrouping);
     el.newGroupBtn.addEventListener('click', () => openGroupModal('create'));
 
+    el.pageLayoutBtn.addEventListener('click', togglePageLayoutPopover);
+    el.layoutPosGroup.querySelectorAll('[data-pos]').forEach((btn) => {
+      btn.addEventListener('click', () => applyPageLayout({ position: btn.dataset.pos }, 'now'));
+    });
+    const bindLayoutSlider = (input, key) => {
+      input.addEventListener('input', () => applyPageLayout({ [key]: Number(input.value) }, 'schedule'));
+      input.addEventListener('change', () => { persistNow(); });
+    };
+    bindLayoutSlider(el.layoutLeftRange, 'left');
+    bindLayoutSlider(el.layoutRightRange, 'right');
+    bindLayoutSlider(el.layoutTopRange, 'top');
+    bindLayoutSlider(el.layoutWidthRange, 'width');
+    el.layoutFullWidthBtn.addEventListener('click', () => {
+      const nextWidth = state.pageLayout.width === 0 ? lastNonZeroWidth : 0;
+      applyPageLayout({ width: nextWidth }, 'now');
+    });
+    el.layoutResetBtn.addEventListener('click', () => {
+      lastNonZeroWidth = DEFAULT_PAGE_LAYOUT.width;
+      applyPageLayout({ ...DEFAULT_PAGE_LAYOUT }, 'now');
+    });
+    el.layoutCloseBtn.addEventListener('click', () => {
+      closePageLayoutPopover(true);
+      el.editor.focus({ preventScroll: true });
+    });
+
     el.notesList.addEventListener('contextmenu', (e) => {
       const item = e.target.closest('.note-item');
       if (item) {
@@ -1526,9 +2018,17 @@
 
     document.addEventListener('mousedown', (e) => {
       if (contextMenuEl && !contextMenuEl.contains(e.target)) closeContextMenu();
+      if (el.pageLayoutPopover && !el.pageLayoutPopover.hidden
+          && !el.pageLayoutPopover.contains(e.target)
+          && !el.pageLayoutBtn.contains(e.target)) {
+        closePageLayoutPopover(true);
+      }
     });
     window.addEventListener('blur', closeContextMenu);
-    window.addEventListener('resize', closeContextMenu);
+    window.addEventListener('resize', () => {
+      closeContextMenu();
+      positionPageLayoutPopover();
+    });
 
     el.editor.addEventListener('input', handleEditorInput);
     el.editor.addEventListener('paste', handlePaste);
@@ -1579,9 +2079,19 @@
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        if (el.updateModalBackdrop && !el.updateModalBackdrop.hidden) {
+          e.preventDefault();
+          closeUpdateModal();
+          return;
+        }
         if (!el.modalBackdrop.hidden) {
           e.preventDefault();
           closeGroupModal();
+          return;
+        }
+        if (el.pageLayoutPopover && !el.pageLayoutPopover.hidden) {
+          e.preventDefault();
+          closePageLayoutPopover(true);
           return;
         }
         if (contextMenuEl) {
@@ -1654,6 +2164,9 @@
         } else if (key === 'g' && e.shiftKey) {
           e.preventDefault();
           toggleGrouping();
+        } else if (key === 'm' && e.shiftKey) {
+          e.preventDefault();
+          togglePageLayoutPopover();
         } else if (!inTextField && !e.shiftKey && (key === 'l' || key === 'e' || key === 'r' || key === 'j')) {
           e.preventDefault();
           const map = { l: 'left', e: 'center', r: 'right', j: 'justify' };
@@ -1668,6 +2181,7 @@
       const payload = buildPayload();
       try {
         localStorage.setItem('minimal-notes-theme', state.theme);
+        localStorage.setItem(LAYOUT_CACHE_KEY, JSON.stringify(state.pageLayout));
         if (!hasDesktop) localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
       } catch (_) {}
       if (hasDesktop) window.notesAPI.save(payload);
@@ -1695,6 +2209,8 @@
         else if (action === 'format:align-center') setAlignment('center');
         else if (action === 'format:align-right') setAlignment('right');
         else if (action === 'format:align-justify') setAlignment('justify');
+        else if (action === 'format:margins') togglePageLayoutPopover();
+        else if (action === 'app:check-updates') openUpdateModal({});
       });
     }
   }
@@ -1799,7 +2315,9 @@
     }
 
     applyTheme(stored && (stored.theme === 'dark' || stored.theme === 'light') ? stored.theme : state.theme, false);
+    applyPageLayout(stored && stored.pageLayout ? stored.pageLayout : DEFAULT_PAGE_LAYOUT, false);
     bindEvents();
+    initUpdates();
     renderList();
     loadEditor();
     if (state.activeId && state.notes.length) el.editor.dataset.loadedFor = state.activeId;
@@ -2160,6 +2678,175 @@
       await sleep(160);
       assert('darkThemeReadyForReloadPersistence', state.theme === 'dark' && mainBg() === darkMainBg);
 
+      // 16. Поля и положение текста на странице: слева по умолчанию даже на широком окне + настройка
+      const innerEl = document.querySelector('.editor-inner');
+      const measureGaps = () => {
+        const ir = innerEl.getBoundingClientRect();
+        const sr = el.editorScroll.getBoundingClientRect();
+        const contentLeft = sr.left + el.editorScroll.clientLeft;
+        const contentW = el.editorScroll.clientWidth;
+        const cs = getComputedStyle(innerEl);
+        return {
+          leftGap: ir.left - contentLeft,
+          rightGap: (contentLeft + contentW) - ir.right,
+          topPad: parseFloat(cs.paddingTop) || 0,
+          innerWidth: ir.width,
+          contentW,
+          maxWidth: cs.maxWidth
+        };
+      };
+
+      applyPageLayout({ ...DEFAULT_PAGE_LAYOUT }, false);
+      let g = measureGaps();
+      assert('layoutDefaultIsLeftPosition', state.pageLayout.position === 'left'
+        && state.pageLayout.left === 40 && state.pageLayout.width === 1200
+        && Math.abs(g.leftGap - 40) <= 1);
+      assert('layoutDefaultRespectsWidthAndMargins', Math.abs(g.innerWidth - Math.min(1200, g.contentW - 80)) <= 2);
+      if (g.contentW > 1320) {
+        const centerLeftGap = (g.contentW - Math.min(1200, g.contentW - 80)) / 2;
+        assert('layoutWideWindowDoesNotCenterText', g.leftGap < 60 && g.leftGap < centerLeftGap - 30
+          && Math.abs(g.innerWidth - 1200) <= 1);
+      }
+
+      // Кнопка «Поля» видна справа на панели и не обрезана горизонтальной прокруткой тулбара
+      const tRect = el.toolbar.getBoundingClientRect();
+      const btnRect = el.pageLayoutBtn.getBoundingClientRect();
+      const themeRect = el.themeToggleBtn.getBoundingClientRect();
+      assert('pageLayoutBtnVisibleWithoutToolbarOverflow',
+        el.toolbar.scrollWidth <= el.toolbar.clientWidth + 1
+        && btnRect.width > 0 && btnRect.left >= tRect.left && btnRect.right <= tRect.right + 1
+        && themeRect.right <= tRect.right + 1);
+
+      el.pageLayoutBtn.click();
+      await sleep(20);
+      const popRect = el.pageLayoutPopover.getBoundingClientRect();
+      assert('layoutPopoverOpensInsideViewport', !el.pageLayoutPopover.hidden
+        && el.pageLayoutBtn.getAttribute('aria-expanded') === 'true'
+        && el.pageLayoutBtn.classList.contains('active')
+        && popRect.left >= 0 && popRect.right <= window.innerWidth + 1
+        && popRect.top >= 0 && popRect.bottom <= window.innerHeight + 1);
+
+      el.layoutPosGroup.querySelector('[data-pos="center"]').click();
+      await sleep(20);
+      g = measureGaps();
+      assert('layoutPositionCenterCentersColumn', state.pageLayout.position === 'center'
+        && Math.abs(g.leftGap - g.rightGap) <= 2 && !el.pageLayoutPopover.hidden);
+
+      el.layoutPosGroup.querySelector('[data-pos="right"]').click();
+      el.layoutRightRange.value = '120';
+      el.layoutRightRange.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(20);
+      g = measureGaps();
+      assert('layoutRightPositionAndSliderWork', state.pageLayout.position === 'right'
+        && state.pageLayout.right === 120 && Math.abs(g.rightGap - 120) <= 1
+        && el.layoutRightVal.textContent === '120 px');
+
+      el.layoutPosGroup.querySelector('[data-pos="left"]').click();
+      el.layoutLeftRange.value = '96';
+      el.layoutLeftRange.dispatchEvent(new Event('input', { bubbles: true }));
+      el.layoutTopRange.value = '64';
+      el.layoutTopRange.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(20);
+      g = measureGaps();
+      assert('layoutLeftAndTopSlidersWork', state.pageLayout.left === 96 && state.pageLayout.top === 64
+        && Math.abs(g.leftGap - 96) <= 1 && Math.abs(g.topPad - 64) <= 1
+        && el.layoutLeftVal.textContent === '96 px' && el.layoutTopVal.textContent === '64 px');
+
+      el.layoutWidthRange.value = '760';
+      el.layoutWidthRange.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(20);
+      g = measureGaps();
+      assert('layoutWidthSliderWorks', state.pageLayout.width === 760
+        && Math.abs(g.innerWidth - Math.min(760, g.contentW - 96 - 120)) <= 2
+        && el.layoutWidthVal.textContent === '760 px');
+
+      el.layoutFullWidthBtn.click();
+      await sleep(20);
+      g = measureGaps();
+      assert('layoutFullWidthButtonRemovesMaxWidth', state.pageLayout.width === 0
+        && g.maxWidth === 'none' && el.layoutWidthRange.disabled
+        && Math.abs(g.innerWidth - (g.contentW - 96 - 120)) <= 2);
+
+      el.layoutFullWidthBtn.click();
+      await sleep(20);
+      assert('layoutFullWidthToggleRestoresPreviousWidth', state.pageLayout.width === 760
+        && !el.layoutWidthRange.disabled);
+
+      el.layoutResetBtn.click();
+      await sleep(20);
+      g = measureGaps();
+      assert('layoutResetButtonRestoresDefaults', state.pageLayout.left === 40 && state.pageLayout.right === 40
+        && state.pageLayout.top === 32 && state.pageLayout.width === 1200 && state.pageLayout.position === 'left'
+        && el.layoutLeftRange.value === '40' && Math.abs(g.leftGap - 40) <= 1);
+
+      // Закрытие по Escape и открытие/закрытие по клику вне окна
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert('layoutPopoverClosesOnEscape', el.pageLayoutPopover.hidden
+        && el.pageLayoutBtn.getAttribute('aria-expanded') === 'false');
+
+      el.pageLayoutBtn.click();
+      document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      assert('layoutPopoverClosesOnOutsideClick', el.pageLayoutPopover.hidden);
+
+      // В браузере Ctrl+Shift+M работает напрямую (в Electron это делает пункт меню «Формат»)
+      if (!hasDesktop) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+        const openedByKey = !el.pageLayoutPopover.hidden;
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+        assert('layoutShortcutCtrlShiftMInBrowser', openedByKey && el.pageLayoutPopover.hidden);
+      }
+
+      // Оставляем отличительные пользовательские поля для проверки сохранения после перезагрузки
+      applyPageLayout({ left: 56, right: 72, top: 48, width: 680, position: 'left' }, false);
+
+      // 17. Обновления: IPC-мост, кнопка версии и экран состояний окна обновления (без сетевых вызовов)
+      if (hasDesktop && window.notesAPI.checkUpdates) {
+        const ver = await window.notesAPI.getVersion();
+        assert('appVersionIpcWorks', typeof ver === 'string' && /^\d+\.\d+\.\d+$/.test(ver));
+        assert('updateBridgeMethodsExist', ['checkUpdates', 'downloadUpdate', 'applyUpdate', 'cancelUpdateDownload', 'restartApp', 'quitForUpdate', 'onUpdateProgress', 'onUpdateEvent']
+          .every((k) => typeof window.notesAPI[k] === 'function'));
+        await sleep(20);
+        assert('updateVersionButtonVisible', !el.updateBtn.hidden && el.updateBtn.textContent === 'v' + ver);
+      }
+
+      updateUi.info = {
+        currentVersion: '1.2.0',
+        latestVersion: '9.9.9',
+        mode: 'source',
+        notes: 'Новые поля и встроенные обновления',
+        updateAvailable: true,
+        downloadBytes: 250000
+      };
+      updateUi.status = 'available';
+      updateUi.error = '';
+      el.updateModalBackdrop.hidden = false;
+      renderUpdateModal();
+      assert('updateModalAvailableStateRenders', el.updateModalTitle.textContent.includes('Доступна')
+        && el.updateModalBody.textContent.includes('9.9.9')
+        && !el.updateActionBtn.hidden && el.updateActionBtn.textContent.includes('9.9.9')
+        && !el.updateNotes.hidden && el.updateNotes.textContent.includes('Новые поля'));
+
+      updateUi.status = 'downloading';
+      updateUi.progress = { percent: 42, text: 'Скачивание обновления… 42%' };
+      renderUpdateModal();
+      assert('updateModalProgressAndCancelRender', !el.updateProgressWrap.hidden
+        && el.updateProgressFill.style.width === '42%'
+        && el.updateActionBtn.textContent === 'Отмена' && !el.updateActionBtn.classList.contains('primary-btn')
+        && !el.updateCloseBtn.disabled);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      renderUpdateBtn();
+      assert('escapeHidesUpdateModalWithoutLosingDownload', el.updateModalBackdrop.hidden
+        && updateUi.status === 'downloading'
+        && (!hasDesktop || el.updateBtn.textContent.includes('42%')));
+
+      updateUi.status = 'idle';
+      updateUi.info = null;
+      el.updateModalBackdrop.hidden = true;
+      renderUpdateBtn();
+      assert('updateUiCleanlyResetAfterTest', el.updateModalBackdrop.hidden
+        && (hasDesktop ? el.updateBtn.textContent === 'v' + appVersion && !el.updateBtn.classList.contains('has-update') : el.updateBtn.hidden));
+
       // Сохраняем финальное состояние на диск перед перезагрузкой
       hideToast();
       closeContextMenu();
@@ -2178,7 +2865,8 @@
         theme: state.theme,
         groupingEnabled: state.groupingEnabled,
         customTitle: alignNote.title,
-        groupName: alignNote.group
+        groupName: alignNote.group,
+        pageLayout: { ...state.pageLayout }
       }));
     } catch (err) {
       errors.push('Exception: ' + (err && err.stack ? err.stack : String(err)));
@@ -2194,6 +2882,14 @@
     const firstP = paragraphs[0] || null;
     const secondP = paragraphs[1] || null;
     const activeTitleEl = el.notesList.querySelector('.note-item.active .note-title');
+    const expL = expected.pageLayout || DEFAULT_PAGE_LAYOUT;
+    const ir = document.querySelector('.editor-inner').getBoundingClientRect();
+    const sr = el.editorScroll.getBoundingClientRect();
+    const contentLeft = sr.left + el.editorScroll.clientLeft;
+    const contentW = el.editorScroll.clientWidth;
+    const leftGap = ir.left - contentLeft;
+    const rightGap = (contentLeft + contentW) - ir.right;
+    const expLeftGap = expL.position === 'left' ? expL.left : expL.position === 'right' ? contentW - expL.right - expL.width : (contentW - expL.width) / 2;
 
     const uiChecks = {
       baseContentRestored: el.editor.dataset.loadedFor === expected.activeId
@@ -2214,16 +2910,29 @@
       themeRestored: state.theme === expected.theme
         && document.documentElement.dataset.theme === expected.theme
         && getComputedStyle(document.querySelector('.main')).backgroundColor === 'rgb(31, 31, 30)'
-        && el.themeToggleBtn.getAttribute('aria-pressed') === 'true'
+        && el.themeToggleBtn.getAttribute('aria-pressed') === 'true',
+      pageLayoutRestored: !!state.pageLayout
+        && state.pageLayout.left === expL.left
+        && state.pageLayout.right === expL.right
+        && state.pageLayout.top === expL.top
+        && state.pageLayout.width === expL.width
+        && state.pageLayout.position === expL.position
+        && Math.abs(leftGap - expLeftGap) <= 2
+        && Math.abs(ir.width - Math.min(expL.width, contentW - expL.left - expL.right)) <= 2
+        && Math.abs(rightGap - (contentW - leftGap - ir.width)) <= 2
+        && Math.abs((parseFloat(getComputedStyle(document.querySelector('.editor-inner')).paddingTop) || 0) - expL.top) <= 1
+        && JSON.parse(localStorage.getItem('minimal-notes-page-layout') || '{}').left === expL.left
     };
     const uiRestored = Object.values(uiChecks).every(Boolean);
     return {
       ok: uiRestored,
       uiRestored,
       uiChecks,
+      layoutMetrics: { leftGap: Math.round(leftGap * 10) / 10, rightGap: Math.round(rightGap * 10) / 10, width: Math.round(ir.width * 10) / 10, contentW },
       expected: expected.notes,
       expectedTheme: expected.theme,
       expectedGrouping: expected.groupingEnabled,
+      expectedLayout: expL,
       expectedActiveMeta: { id: expected.activeId, title: expected.customTitle, group: expected.groupName }
     };
   };

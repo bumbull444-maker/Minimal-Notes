@@ -4,6 +4,7 @@ directories:
   output: dist
 files:
   - main.js
+  - updater.js
   - preload.js
   - app.js
   - index.html
