@@ -1,0 +1,30 @@
+appId: com.minimalnotes.app
+productName: Заметки
+directories:
+  output: dist
+files:
+  - main.js
+  - preload.js
+  - app.js
+  - index.html
+  - styles.css
+  - icon.ico
+  - package.json
+asar: true
+npmRebuild: false
+win:
+  icon: icon.ico
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Заметки
+  uninstallDisplayName: Заметки
+  artifactName: MinimalNotes-Setup.exe
+portable:
+  artifactName: MinimalNotes-Portable.exe

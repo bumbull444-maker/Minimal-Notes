@@ -10,6 +10,10 @@ const isScreenshot = process.argv.includes('--screenshot');
 if (isSmokeTest || isScreenshot) {
   const tag = isSmokeTest ? 'minimal-notes-smoke' : 'minimal-notes-shot';
   app.setPath('userData', path.join(os.tmpdir(), `${tag}-${process.pid}`));
+} else {
+  // Папка данных фиксирована: установленная версия, Portable.exe и npm start
+  // открывают одни и те же заметки независимо от productName.
+  app.setPath('userData', path.join(app.getPath('appData'), 'minimal-notes'));
 }
 
 const notesFile = () => path.join(app.getPath('userData'), 'notes.json');
