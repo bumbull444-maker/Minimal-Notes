@@ -4,15 +4,15 @@
 
 ## Скачать и сразу пользоваться (Node.js и npm НЕ нужны)
 
-Все готовые файлы лежат на странице **[Releases → Последняя версия](https://github.com/bumbull444-maker/-/releases/latest)**.
+Все готовые файлы лежат на странице **[Releases → Последняя версия](https://github.com/bumbull444-maker/Minimal-Notes/releases/latest)**.
 
 **Версия 1.1.0:** выравнивание текста как в Word, ручное переименование заметок, группы с переключателем вкл/выкл и тёмная тема.
 
 | Способ | Что скачать | Как запустить |
 | --- | --- | --- |
-| **Установщик для Windows** *(рекомендуется)* | [`MinimalNotes-Setup.exe`](https://github.com/bumbull444-maker/-/releases/latest/download/MinimalNotes-Setup.exe) | Запустите скачанный файл и нажимайте «Далее». Программа сама установится, создаст ярлыки на рабочем столе и в меню «Пуск», а удалить её можно как обычную программу Windows. |
-| **Портативная версия для Windows** *(без установки)* | [`MinimalNotes-Portable.exe`](https://github.com/bumbull444-maker/-/releases/latest/download/MinimalNotes-Portable.exe) | Просто откройте скачанный файл — установка не нужна. При первом запуске файл распаковывается во временную папку, поэтому запуск занимает несколько секунд. |
-| **Один HTML-файл** *(вообще без установки, работает и на Windows, и на macOS / Linux)* | [`minimal-notes.html`](https://github.com/bumbull444-maker/-/releases/latest/download/minimal-notes.html) (или прямо в репозитории: [minimal-notes.html](minimal-notes.html) → **Download raw file**) | Откройте скачанный файл двойным щелчком в Chrome, Edge или Firefox. Заметки сохраняются автоматически внутри браузера (`localStorage`). |
+| **Установщик для Windows** *(рекомендуется)* | [`MinimalNotes-Setup.exe`](https://github.com/bumbull444-maker/Minimal-Notes/releases/latest/download/MinimalNotes-Setup.exe) | Запустите скачанный файл и нажимайте «Далее». Программа сама установится, создаст ярлыки на рабочем столе и в меню «Пуск», а удалить её можно как обычную программу Windows. |
+| **Портативная версия для Windows** *(без установки)* | [`MinimalNotes-Portable.exe`](https://github.com/bumbull444-maker/Minimal-Notes/releases/latest/download/MinimalNotes-Portable.exe) | Просто откройте скачанный файл — установка не нужна. При первом запуске файл распаковывается во временную папку, поэтому запуск занимает несколько секунд. |
+| **Один HTML-файл** *(вообще без установки, работает и на Windows, и на macOS / Linux)* | [`minimal-notes.html`](https://github.com/bumbull444-maker/Minimal-Notes/releases/latest/download/minimal-notes.html) (или прямо в репозитории: [minimal-notes.html](minimal-notes.html) → **Download raw file**) | Откройте скачанный файл двойным щелчком в Chrome, Edge или Firefox. Заметки сохраняются автоматически внутри браузера (`localStorage`). |
 
 Также файл `minimal-notes.html` уже лежит в корне репозитория: если скачать репозиторий кнопкой **Code → Download ZIP**, достаточно распаковать архив и открыть `minimal-notes.html` — ничего устанавливать не потребуется.
 
@@ -32,7 +32,7 @@
 Нужен [Node.js](https://nodejs.org/) (с npm). Команды выполняются в папке проекта (в PowerShell при ограничении политики скриптов используйте `npm.cmd` вместо `npm`):
 
 ```bash
-git clone https://github.com/bumbull444-maker/-.git minimal-notes
+git clone https://github.com/bumbull444-maker/Minimal-Notes.git minimal-notes
 cd minimal-notes
 npm install
 node node_modules/electron/install.js   # если бинарник Electron не скачался автоматически
